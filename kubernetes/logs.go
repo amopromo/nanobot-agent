@@ -23,16 +23,20 @@ import (
 type LogManager struct {
 	c       *Collector
 	started time.Time
+	store   bool         // grava as linhas na tabela logs (LOGS_ENABLED)
+	clients *clientStats // nil: sem requisições por IP (accesslog.go)
 
 	mu      sync.Mutex
 	streams map[string]context.CancelFunc // uid/container
 	done    map[string]bool               // containers de pods encerrados já lidos até o fim
 }
 
-func NewLogManager(c *Collector) *LogManager {
+func NewLogManager(c *Collector, clients *clientStats) *LogManager {
 	return &LogManager{
 		c:       c,
 		started: time.Now(),
+		store:   c.cfg.LogsEnabled,
+		clients: clients,
 		streams: map[string]context.CancelFunc{},
 		done:    map[string]bool{},
 	}
@@ -40,7 +44,7 @@ func NewLogManager(c *Collector) *LogManager {
 
 func (lm *LogManager) wanted(ns string) bool {
 	cfg := lm.c.cfg
-	if cfg.ExcludeNS[ns] || cfg.LogExcludeNS[ns] {
+	if !lm.store || cfg.ExcludeNS[ns] || cfg.LogExcludeNS[ns] {
 		return false
 	}
 	return len(cfg.LogNamespaces) == 0 || cfg.LogNamespaces[ns]
@@ -65,7 +69,17 @@ func (lm *LogManager) Run(ctx context.Context) {
 
 func (lm *LogManager) onPod(ctx context.Context, obj any) {
 	pod, ok := obj.(*corev1.Pod)
-	if !ok || !lm.wanted(pod.Namespace) || isScanPod(pod) {
+	if !ok || isScanPod(pod) {
+		return
+	}
+	// Pod de ingress controller: o access log alimenta as requisições por IP mesmo num namespace sem logs gravados
+	// (o traefik do k3s fica no kube-system)
+	ctrl := ""
+	if lm.clients != nil {
+		ctrl, _ = lm.c.ingressController(pod)
+	}
+	store := lm.wanted(pod.Namespace)
+	if !store && ctrl == "" {
 		return
 	}
 	statuses := append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
@@ -84,7 +98,7 @@ func (lm *LogManager) onPod(ctx context.Context, obj any) {
 		sctx, cancel := context.WithCancel(ctx)
 		lm.streams[key] = cancel
 		lm.mu.Unlock()
-		go lm.stream(sctx, key, pod.Namespace, pod.Name, pod.UID, cs.Name, pod.CreationTimestamp.Time)
+		go lm.stream(sctx, key, pod.Namespace, pod.Name, pod.UID, cs.Name, pod.CreationTimestamp.Time, logSink{store: store, ctrl: ctrl})
 	}
 }
 
@@ -104,7 +118,13 @@ func (lm *LogManager) stopPod(uid string) {
 	}
 }
 
-func (lm *LogManager) stream(ctx context.Context, key, ns, name string, uid types.UID, container string, created time.Time) {
+// logSink: para onde vão as linhas de um stream (a tabela logs e/ou as requisições por IP do controller).
+type logSink struct {
+	store bool
+	ctrl  string
+}
+
+func (lm *LogManager) stream(ctx context.Context, key, ns, name string, uid types.UID, container string, created time.Time, sink logSink) {
 	defer func() {
 		lm.mu.Lock()
 		delete(lm.streams, key)
@@ -122,7 +142,10 @@ func (lm *LogManager) stream(ctx context.Context, key, ns, name string, uid type
 			return
 		}
 		terminal := pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
-		ref := lm.c.RegisterPod(pod, time.Now().UTC().Truncate(time.Second))
+		var ref podRef
+		if sink.store {
+			ref = lm.c.RegisterPod(pod, time.Now().UTC().Truncate(time.Second))
+		}
 
 		opts := &corev1.PodLogOptions{Container: container, Follow: !terminal, Timestamps: true}
 		if !last.IsZero() {
@@ -131,7 +154,7 @@ func (lm *LogManager) stream(ctx context.Context, key, ns, name string, uid type
 		}
 		rc, err := lm.c.cs.CoreV1().Pods(ns).GetLogs(name, opts).Stream(ctx)
 		if err == nil {
-			last, err = lm.read(rc, ref, container, last)
+			last, err = lm.read(rc, ref, container, last, sink)
 			rc.Close()
 		}
 		if ctx.Err() != nil {
@@ -158,7 +181,7 @@ func (lm *LogManager) stream(ctx context.Context, key, ns, name string, uid type
 }
 
 // read devolve o timestamp da última linha; linhas com timestamp <= last são repetição (o sinceTime da API é por segundo).
-func (lm *LogManager) read(r io.Reader, ref podRef, container string, last time.Time) (time.Time, error) {
+func (lm *LogManager) read(r io.Reader, ref podRef, container string, last time.Time, sink logSink) (time.Time, error) {
 	// Buffer pequeno: são centenas de streams abertos; linhas maiores são montadas em partes (readLine)
 	br := bufio.NewReaderSize(r, 4096)
 	maxLen := lm.c.cfg.LogMaxLineBytes
@@ -178,8 +201,13 @@ func (lm *LogManager) read(r io.Reader, ref podRef, container string, last time.
 			ts = ts.UTC()
 			if ts.After(last) {
 				last = ts
-				lm.c.store.T.Logs.Append(LogRow{TS: ts, PodID: ref.id, WorkloadID: ref.workloadID, NamespaceID: ref.namespaceID,
-					Container: container, Message: msg})
+				if sink.store {
+					lm.c.store.T.Logs.Append(LogRow{TS: ts, PodID: ref.id, WorkloadID: ref.workloadID, NamespaceID: ref.namespaceID,
+						Container: container, Message: msg})
+				}
+				if sink.ctrl != "" {
+					lm.clients.observe(sink.ctrl, ts, msg)
+				}
 			}
 		}
 		if err != nil {

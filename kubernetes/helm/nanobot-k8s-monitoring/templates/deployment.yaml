@@ -55,6 +55,21 @@ spec:
               valueFrom:
                 resourceFieldRef:
                   resource: limits.memory
+            {{- with .Values.gateways.geoip.urlSecret }}
+            # URLs das bases de GeoIP (podem ter a license key da MaxMind)
+            - name: GEOIP_CITY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: city_url
+                  optional: true
+            - name: GEOIP_ASN_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: asn_url
+                  optional: true
+            {{- end }}
           ports:
             - name: health
               containerPort: 8080
@@ -83,6 +98,16 @@ spec:
               readOnly: true
             - name: buffer
               mountPath: /data
+            {{- if .Values.gateways.gcp.credentialsSecret }}
+            - name: gcp-credentials
+              mountPath: /etc/nanobot-k8s-gcp
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateways.geoip.existingClaim }}
+            - name: geoip
+              mountPath: /geoip
+              readOnly: true
+            {{- end }}
       volumes:
         - name: credentials
           secret:
@@ -91,6 +116,17 @@ spec:
         - name: buffer
           emptyDir:
             sizeLimit: {{ .Values.bufferSizeLimit }}
+        {{- with .Values.gateways.gcp.credentialsSecret }}
+        - name: gcp-credentials
+          secret:
+            secretName: {{ . }}
+        {{- end }}
+        {{- with .Values.gateways.geoip.existingClaim }}
+        - name: geoip
+          persistentVolumeClaim:
+            claimName: {{ . }}
+            readOnly: true
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

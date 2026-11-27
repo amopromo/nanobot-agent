@@ -25,3 +25,7 @@ func nodeID(cluster, node string) int64 { return stableID("node", cluster, node)
 
 // O uid diferencia pods recriados com o mesmo nome (StatefulSet).
 func podID(cluster, uid string) int64 { return stableID("pod", cluster, uid) }
+
+func serviceID(cluster, ns, name string) int64 { return stableID("service", cluster, ns, name) }
+
+func ingressID(cluster, ns, name string) int64 { return stableID("ingress", cluster, ns, name) }

@@ -21,6 +21,31 @@ data:
   LOG_EXCLUDE_NAMESPACES: {{ join "," .Values.logs.excludeNamespaces | quote }}
   LOG_MAX_LINE_BYTES: {{ .Values.logs.maxLineBytes | quote }}
   LOG_LEVEL: {{ .Values.logLevel | quote }}
+  GATEWAYS: {{ .Values.gateways.enabled | quote }}
+  {{- if .Values.gateways.enabled }}
+  GATEWAY_INTERVAL: {{ .Values.gateways.interval | quote }}
+  INGRESS_METRICS: {{ .Values.gateways.metrics.enabled | quote }}
+  INGRESS_NGINX_SELECTOR: {{ .Values.gateways.nginx.selector | quote }}
+  INGRESS_NGINX_METRICS_PORT: {{ .Values.gateways.nginx.metricsPort | quote }}
+  INGRESS_TRAEFIK_SELECTOR: {{ .Values.gateways.traefik.selector | quote }}
+  INGRESS_TRAEFIK_METRICS_PORT: {{ .Values.gateways.traefik.metricsPort | quote }}
+  INGRESS_SLOW_SECONDS: {{ .Values.gateways.slowSeconds | quote }}
+  GCP_METRICS: {{ .Values.gateways.gcp.enabled | quote }}
+  GCP_PROJECT: {{ .Values.gateways.gcp.project | quote }}
+  {{- if .Values.gateways.gcp.credentialsSecret }}
+  GCP_CREDENTIALS_FILE: /etc/nanobot-k8s-gcp/credentials.json
+  {{- end }}
+  INGRESS_CLIENT_STATS: {{ .Values.gateways.clients.enabled | quote }}
+  INGRESS_CLIENT_TOP_IPS: {{ .Values.gateways.clients.topIPs | quote }}
+  INGRESS_CLIENT_MAX_IPS: {{ .Values.gateways.clients.maxIPs | quote }}
+  INGRESS_VISITORS_MAX: {{ .Values.gateways.clients.maxVisitors | quote }}
+  GEOIP_REFRESH: {{ .Values.gateways.geoip.refresh | quote }}
+  GEOIP_LANG: {{ .Values.gateways.geoip.lang | quote }}
+  {{- if .Values.gateways.geoip.existingClaim }}
+  GEOIP_CITY_DB: {{ .Values.gateways.geoip.cityFile | quote }}
+  GEOIP_ASN_DB: {{ .Values.gateways.geoip.asnFile | quote }}
+  {{- end }}
+  {{- end }}
   SECURITY_SCAN: {{ .Values.security.enabled | quote }}
   {{- if .Values.security.enabled }}
   AGENT_IMAGE: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
