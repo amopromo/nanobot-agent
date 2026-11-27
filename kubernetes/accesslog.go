@@ -160,7 +160,11 @@ func (cs *clientStats) flush(now time.Time) []IngressClientRow {
 	geoOf := func(ip string) geoInfo {
 		g, ok := geoCache[ip]
 		if !ok {
-			g = cs.geo.lookup(ip)
+			if internalIP(ip) {
+				g = geoInfo{country: internalCountry, org: internalOrg}
+			} else {
+				g = cs.geo.lookup(ip)
+			}
 			geoCache[ip] = g
 		}
 		return g

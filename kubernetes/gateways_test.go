@@ -344,6 +344,16 @@ func TestClientStats(t *testing.T) {
 	if o := by[clientOther]; o.Requests != 2 || o.Status5xx != 1 {
 		t.Fatalf("other: %+v", o)
 	}
+	if scan.Country != nil || scan.ASOrg != nil { // IP público sem base de GeoIP: sem localização
+		t.Fatalf("localização sem base: %+v", scan)
+	}
+	cs.observe(ctrlNginx, ts.Add(3*time.Minute), line("10.142.0.20", "/", 200))
+	cs.observe(ctrlNginx, ts.Add(3*time.Minute), line("100.64.1.2", "/", 200))
+	for _, r := range cs.flush(created.Add(10 * time.Minute)) {
+		if r.Country == nil || *r.Country != internalCountry || r.ASOrg == nil || *r.ASOrg != internalOrg || r.City != nil {
+			t.Fatalf("rede interna: %+v", r)
+		}
+	}
 	if !scan.TS.Equal(created) {
 		t.Fatalf("minuto: %v", scan.TS)
 	}

@@ -226,6 +226,24 @@ func (g *geoDB) lookup(ip string) geoInfo {
 	return out
 }
 
+// Rede interna: country = "LAN" (não é um código ISO), sem estado/cidade. Vale também sem base de GeoIP.
+const (
+	internalCountry = "LAN"
+	internalOrg     = "Internal network"
+)
+
+var cgnat = netip.MustParsePrefix("100.64.0.0/10")
+
+// internalIP: endereço privado (10/8, 172.16/12, 192.168/16, fc00::/7), CGNAT (100.64/10), loopback ou link-local.
+func internalIP(ip string) bool {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified() || cgnat.Contains(addr)
+}
+
 func localName(names map[string]string, lang string) string {
 	if v := names[lang]; v != "" {
 		return v
