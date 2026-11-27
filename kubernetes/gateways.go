@@ -523,11 +523,23 @@ func (r *serviceResolver) upstream(name string) (ns, svc string, ok bool) {
 	}
 }
 
-// router: o ingress de um router do traefik ("<ns>-<ingress>-<host>-<path>@kubernetes"), pelo maior prefixo.
+// router: o ingress de um router do traefik ("<ns>-<ingress>-<host>-<path>@kubernetes"), pelo maior prefixo. Com o
+// entrypoint na anotação do Ingress (router.entrypoints), o traefik põe o nome dele na frente
+// ("websecure-<ns>-<ingress>-..."): sem achar, tenta de novo sem o primeiro segmento.
 func (r *serviceResolver) router(name string) (ingressKey, bool) {
 	if i := strings.IndexByte(name, '@'); i >= 0 {
 		name = name[:i]
 	}
+	if k, ok := r.routerPrefix(name); ok {
+		return k, true
+	}
+	if i := strings.IndexByte(name, '-'); i > 0 {
+		return r.routerPrefix(name[i+1:])
+	}
+	return ingressKey{}, false
+}
+
+func (r *serviceResolver) routerPrefix(name string) (ingressKey, bool) {
 	for s := name; ; {
 		if k, found := r.ingPrefix[s]; found {
 			return k, true

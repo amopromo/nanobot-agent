@@ -150,6 +150,15 @@ func TestGatewayInventory(t *testing.T) {
 	if k, ok := r.router("prod-admin-admin-example-com-@kubernetes"); !ok || k.name != "admin" || r.single[k] != "api-admin" {
 		t.Fatalf("router traefik: %+v %v", k, ok)
 	}
+	// Ingress com router.entrypoints: o traefik põe o entrypoint na frente do nome
+	for _, name := range []string{"websecure-prod-admin-admin-example-com@kubernetes", "web-prod-admin-admin-example-com@kubernetes"} {
+		if k, ok := r.router(name); !ok || k.name != "admin" || k.ns != "prod" {
+			t.Fatalf("router com entrypoint %s: %+v %v", name, k, ok)
+		}
+	}
+	if _, ok := r.router("websecure-outro-namespace-x@kubernetes"); ok {
+		t.Fatal("router de ingress inexistente resolvido")
+	}
 }
 
 const nginxMetrics = `# HELP nginx_ingress_controller_requests The total number of client requests
@@ -303,6 +312,26 @@ func TestAccessLogParse(t *testing.T) {
 		if _, ok := parseAccessLog(ctrlNginx, line); ok {
 			t.Fatalf("linha que não é de acesso: %q", line)
 		}
+	}
+}
+
+func TestClientStatsTraefikEntrypointRouter(t *testing.T) {
+	cfg, creds := gatewayConfig(t)
+	created := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	col, _, _ := newTestCollector(t, cfg, creds, created, gatewayObjects(created)...)
+	r := col.newServiceResolver()
+	cs := newClientStats(cfg, func() *serviceResolver { return r })
+	line := `10.142.0.20, fd00::1, 127.0.0.1 - - [27/Nov/2026:10:00:01 +0000] "GET / HTTP/2.0" 200 18432 "-" ` +
+		`"Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36" 65 "websecure-prod-admin-admin-example-com@kubernetes" "http://10.91.6.74:8080" 2ms`
+	cs.observe(ctrlTraefik, created.Add(time.Second), line)
+	rows := cs.flush(created.Add(5 * time.Minute))
+	if len(rows) != 1 || rows[0].Ingress == nil || *rows[0].Ingress != "admin" || rows[0].Service == nil || *rows[0].Service != "api-admin" ||
+		rows[0].IP != "10.142.0.20" || rows[0].Country == nil || *rows[0].Country != internalCountry {
+		t.Fatalf("linha do traefik: %+v", rows)
+	}
+	v := cs.visitors.rows(cfg, created.Add(time.Minute))
+	if len(v) != 1 || v[0].Ingress == nil || *v[0].Ingress != "admin" || v[0].Visitors5m != 1 || v[0].Linux != 1 {
+		t.Fatalf("visitantes: %+v", v)
 	}
 }
 
