@@ -252,8 +252,9 @@ func (cs *clientStats) flush(now time.Time) []IngressClientRow {
 // Formatos do access log
 // ---------------------------------------------------------------------------
 
-// Começo comum do nginx e do traefik (CLF): IP - usuário [hora] "MÉTODO path protocolo" status bytes "referer" "ua"
-const clfPrefix = `^(\S+) - \S* \[[^\]]*\] "([A-Z]+) (\S+)[^"]*" (\d{3}) (\d+|-) "[^"]*" "((?:[^"\\]|\\.)*)"`
+// Começo comum do nginx e do traefik (CLF): IP - usuário [hora] "MÉTODO path protocolo" status bytes "referer" "ua".
+// O traefik com forwardedHeaders confiáveis escreve no lugar do IP a lista do X-Forwarded-For ("cliente, proxy1, ...").
+const clfPrefix = `^(.+?) - \S* \[[^\]]*\] "([A-Z]+) (\S+)[^"]*" (\d{3}) (\d+|-) "[^"]*" "((?:[^"\\]|\\.)*)"`
 
 // ingress-nginx (log-format-upstream padrão): ... $request_length $request_time [$proxy_upstream_name] ...
 var nginxLogRe = regexp.MustCompile(clfPrefix + ` \d+ ([\d.]+) \[([^\]]*)\]`)
@@ -298,7 +299,7 @@ func parseAccessLog(ctrl, msg string) (accessEntry, bool) {
 }
 
 func clfEntry(m []string) accessEntry {
-	e := accessEntry{ip: m[1], method: m[2], path: normalizePath(m[3]), ua: strings.ReplaceAll(m[6], `\"`, `"`)}
+	e := accessEntry{ip: clientIP(m[1]), method: m[2], path: normalizePath(m[3]), ua: strings.ReplaceAll(m[6], `\"`, `"`)}
 	e.status, _ = strconv.Atoi(m[4])
 	e.bytes, _ = strconv.ParseInt(m[5], 10, 64)
 	return e
@@ -320,7 +321,7 @@ func parseTraefikJSON(msg string) (accessEntry, bool) {
 	if err := json.Unmarshal([]byte(msg), &j); err != nil || j.ClientHost == "" || j.DownstreamStatus == 0 {
 		return accessEntry{}, false
 	}
-	e := accessEntry{ip: j.ClientHost, method: j.RequestMethod, path: normalizePath(j.RequestPath), ua: j.UserAgent,
+	e := accessEntry{ip: clientIP(j.ClientHost), method: j.RequestMethod, path: normalizePath(j.RequestPath), ua: j.UserAgent,
 		status: j.DownstreamStatus, bytes: j.DownstreamContentSize, router: j.RouterName, upstream: j.ServiceName}
 	if j.Duration > 0 {
 		e.latencyMS = ptr(j.Duration / 1e6)
@@ -337,3 +338,18 @@ func normalizePath(p string) string {
 }
 
 func validIP(s string) bool { return net.ParseIP(s) != nil }
+
+// clientIP: o IP do cliente num campo que pode ser a lista do X-Forwarded-For (o primeiro é quem fez a requisição;
+// os seguintes, os proxies) e pode ter a porta.
+func clientIP(field string) string {
+	for _, part := range strings.Split(field, ",") {
+		part = strings.TrimSpace(part)
+		if host, _, err := net.SplitHostPort(part); err == nil {
+			part = host
+		}
+		if validIP(part) {
+			return part
+		}
+	}
+	return strings.TrimSpace(field)
+}

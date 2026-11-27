@@ -285,6 +285,15 @@ func TestAccessLogParse(t *testing.T) {
 	if !ok || e.ip != "198.51.100.2" || e.router == "" || e.latencyMS == nil || *e.latencyMS != 12 {
 		t.Fatalf("traefik: %+v %v", e, ok)
 	}
+	// traefik com forwardedHeaders.insecure: a lista do X-Forwarded-For no lugar do IP
+	xff := `2001:db8:1::4e5a, fd00::1, 2001:db8:2::283a, 127.0.0.1 - - [27/Nov/2026:03:40:43 +0000] "GET /x HTTP/1.1" 404 19 "-" "kubectl/v1.35.10 (linux/amd64) kubernetes/9fe4751,gzip(gfe)" 1 "-" "-" 0ms`
+	e, ok = parseAccessLog(ctrlTraefik, xff)
+	if !ok || e.ip != "2001:db8:1::4e5a" || e.status != 404 || !strings.HasPrefix(e.ua, "kubectl/") || e.latencyMS == nil {
+		t.Fatalf("traefik xff: %+v %v", e, ok)
+	}
+	if got := clientIP("203.0.113.9:54321"); got != "203.0.113.9" {
+		t.Fatalf("ip com porta: %q", got)
+	}
 	js := `{"ClientHost":"2001:db8::1","RequestMethod":"GET","RequestPath":"/x?y=1","DownstreamStatus":503,"DownstreamContentSize":10,"Duration":2500000,"RouterName":"r","ServiceName":"prod-api-admin-443@kubernetes"}`
 	e, ok = parseAccessLog(ctrlTraefik, js)
 	if !ok || e.ip != "2001:db8::1" || e.status != 503 || e.path != "/x" || *e.latencyMS != 2.5 || e.upstream == "" {

@@ -64,6 +64,43 @@ Com `gateways.enabled` (ligado), o agente grava:
 
 Sem a permissão de ler services/endpointslices/ingresses (chart anterior), o agente avisa no log e segue sem gateways.
 
+### O que precisa estar ligado nos ingress controllers
+
+As métricas de tráfego e latência vêm do `/metrics`; **visitantes, dispositivos e requisições por IP dependem do access log** do controller, com o **IP do cliente** e o **user agent**. Sem access log, as telas mostram tráfego e latência, mas não visitantes nem clientes.
+
+| Controller | Métricas (tráfego, latência) | Access log (visitantes, IPs, dispositivos) |
+|---|---|---|
+| ingress-nginx | o controller expõe o `/metrics` na porta 10254 (`--enable-metrics`, ligado por padrão); `controller.metrics.enabled` do chart publica a porta e cria o Service/ServiceMonitor | ligado por padrão, no formato padrão (`log-format-upstream` sem mudança) |
+| traefik | `metrics.prometheus` com o entrypoint `metrics` (padrão do chart e do k3s, porta 9100) | **desligado por padrão**: ligar, e manter o header `User-Agent` (o chart descarta todos os headers do log) |
+| GCE (GKE) | Cloud Monitoring (`roles/monitoring.viewer`) | não existe no cluster (o log do load balancer fica no Cloud Logging): sem visitantes nem clientes |
+
+**traefik pelo chart helm oficial** (`traefik/traefik`; em versões antigas do chart a chave é `logs.access`: confira com `helm show values`):
+
+```yaml
+accessLog:
+  enabled: true            # --accesslog=true (formato common, o que o agente lê; json também serve)
+  fields:
+    headers:
+      names:
+        User-Agent: keep   # sem isso o user agent sai "-" e todo mundo conta como bot
+```
+
+```bash
+helm get values traefik -n traefik -o yaml > traefik-values.yaml   # os valores atuais, para não perder nada
+helm upgrade traefik traefik/traefik -n traefik --version <a mesma instalada> -f traefik-values.yaml \
+  --set accessLog.enabled=true --set accessLog.fields.headers.names.User-Agent=keep
+```
+
+Sem helm (k3s: `HelmChartConfig` do traefik no kube-system, ou os argumentos do Deployment): `--accesslog=true`, `--accesslog.fields.headers.defaultmode=drop` e `--accesslog.fields.headers.names.User-Agent=keep`.
+
+**IP do cliente:**
+
+- O agente usa o primeiro IP do campo de origem. Com `forwardedHeaders.insecure` (ou `trustedIPs`), o traefik escreve ali a lista do `X-Forwarded-For` (`cliente, proxy1, proxy2`), e o primeiro é o cliente. Sem confiar nos forwarded headers, o campo tem só o IP de quem conectou no traefik.
+- Atrás de um load balancer, o IP de origem só chega ao controller com `externalTrafficPolicy: Local` no Service do controller, com PROXY protocol ou com os forwarded headers confiáveis (ingress-nginx: `use-forwarded-headers: "true"` no ConfigMap). Sem nada disso, todo o tráfego aparece como o IP do load balancer ou do nó, e a contagem por IP e os visitantes ficam errados.
+- Com `forwardedHeaders.insecure`, o cliente pode mandar um `X-Forwarded-For` falso e aparecer com outro IP: prefira `trustedIPs` com os IPs dos proxies na frente do traefik.
+
+**Volume:** com o access log ligado, cada requisição vira uma linha de log. As linhas seguem `logs.namespaces`/`logs.excludeNamespaces`: para ter só os agregados (visitantes e clientes) sem gravar as linhas no storage, ponha o namespace do controller em `logs.excludeNamespaces`. O agente continua lendo o log do controller para as contas.
+
 ## Onde os dados ficam
 
 `<storage.path>/<clusterName>/<tabela>/dt=AAAA-MM-DD/hh=HH/<arquivo>.parquet`, com dia e hora (UTC) do horário das linhas:
