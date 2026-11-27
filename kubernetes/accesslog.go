@@ -26,6 +26,7 @@ type clientStats struct {
 	resolver func() *serviceResolver
 	geo      *geoDB // nil: sem GeoIP
 	visitors *visitors
+	paths    *pathStats
 
 	mu      sync.Mutex
 	minutes map[time.Time]*clientMinute
@@ -57,7 +58,8 @@ const (
 )
 
 func newClientStats(cfg *Config, resolver func() *serviceResolver) *clientStats {
-	return &clientStats{cfg: cfg, resolver: resolver, minutes: map[time.Time]*clientMinute{}, visitors: newVisitors(cfg.VisitorsMax)}
+	return &clientStats{cfg: cfg, resolver: resolver, minutes: map[time.Time]*clientMinute{}, visitors: newVisitors(cfg.VisitorsMax),
+		paths: newPathStats(cfg)}
 }
 
 type accessEntry struct {
@@ -92,6 +94,7 @@ func (cs *clientStats) observe(ctrl string, ts time.Time, msg string) {
 		return
 	}
 	cs.visitors.observe(clientKey{ctrl: ctrl, ns: ns, ingress: ing, service: svc}, ts, e.ip, e.ua)
+	cs.paths.observe(pathKey{ctrl: ctrl, ns: ns, ingress: ing, service: svc, path: e.path}, ts, e)
 	minute := ts.UTC().Truncate(time.Minute)
 	cs.mu.Lock()
 	defer cs.mu.Unlock()

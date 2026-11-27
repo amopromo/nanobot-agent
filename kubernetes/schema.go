@@ -240,6 +240,27 @@ type IngressClientRow struct {
 	ASOrg   *string `parquet:"as_org,optional"` // provedor (ex.: Amazon.com, Inc.)
 }
 
+// IngressPathRow são as requisições de um ingress por path no minuto (paths.go), a partir do access log. path é sem a
+// query string; "other" soma os paths além de INGRESS_PATH_TOP (ou de INGRESS_PATH_MAX em memória). A latência vem
+// como soma e contagem para a média de vários minutos sair certa.
+type IngressPathRow struct {
+	TS           time.Time `parquet:"ts,timestamp(microsecond:local)"`
+	Controller   string    `parquet:"controller"`
+	NamespaceID  *int64    `parquet:"namespace_id,optional"`
+	Ingress      *string   `parquet:"ingress,optional"`
+	Service      *string   `parquet:"service,optional"`
+	Path         string    `parquet:"path"`
+	Requests     int64     `parquet:"requests"`
+	Status4xx    int64     `parquet:"status_4xx"`
+	Status5xx    int64     `parquet:"status_5xx"`
+	BytesSent    int64     `parquet:"bytes_sent"`
+	Slow         int64     `parquet:"slow"` // latência >= INGRESS_SLOW_SECONDS
+	LatencySumMS *float64  `parquet:"latency_sum_ms,optional"`
+	LatencyCount int64     `parquet:"latency_count"`
+	LatencyMaxMS *float64  `parquet:"latency_max_ms,optional"`
+	Clients      int64     `parquet:"clients"` // IPs diferentes (até 100 contados)
+}
+
 // Varredura de vulnerabilidades das imagens (security.go). A varredura é por digest: uma imagem usada por vários
 // workloads é varrida uma vez só, e image_workloads liga o digest aos workloads que o usavam no início do ciclo.
 
@@ -315,6 +336,7 @@ type Tables struct {
 	IngressSamples *Table[IngressSampleRow]
 	IngressClients *Table[IngressClientRow]
 	Visitors       *Table[IngressVisitorRow]
+	IngressPaths   *Table[IngressPathRow]
 }
 
 func newTables() *Tables {
@@ -339,12 +361,13 @@ func newTables() *Tables {
 		IngressSamples: newTable("ingress_samples", true, func(r *IngressSampleRow) time.Time { return r.TS }, nil),
 		IngressClients: newTable("ingress_clients", true, func(r *IngressClientRow) time.Time { return r.TS }, nil),
 		Visitors:       newTable("ingress_visitors", true, func(r *IngressVisitorRow) time.Time { return r.TS }, nil),
+		IngressPaths:   newTable("ingress_paths", true, func(r *IngressPathRow) time.Time { return r.TS }, nil),
 	}
 }
 
 func (t *Tables) all() []anyTable {
 	return []anyTable{t.Clusters, t.Namespaces, t.Workloads, t.Nodes, t.Pods, t.PodSamples, t.NodeSamples, t.HPASamples, t.Logs,
-		t.ImageWorkloads, t.ImageScans, t.Vulnerabilities, t.Services, t.Ingresses, t.IngressSamples, t.IngressClients, t.Visitors}
+		t.ImageWorkloads, t.ImageScans, t.Vulnerabilities, t.Services, t.Ingresses, t.IngressSamples, t.IngressClients, t.Visitors, t.IngressPaths}
 }
 
 func ptr[T any](v T) *T { return &v }

@@ -38,6 +38,8 @@ data:
   INGRESS_CLIENT_STATS: {{ .Values.gateways.clients.enabled | quote }}
   INGRESS_CLIENT_TOP_IPS: {{ .Values.gateways.clients.topIPs | quote }}
   INGRESS_CLIENT_MAX_IPS: {{ .Values.gateways.clients.maxIPs | quote }}
+  INGRESS_PATH_TOP: {{ .Values.gateways.clients.topPaths | default 200 | quote }}
+  INGRESS_PATH_MAX: {{ .Values.gateways.clients.maxPaths | default 5000 | quote }}
   INGRESS_VISITORS_MAX: {{ .Values.gateways.clients.maxVisitors | quote }}
   GEOIP_REFRESH: {{ .Values.gateways.geoip.refresh | quote }}
   GEOIP_LANG: {{ .Values.gateways.geoip.lang | quote }}

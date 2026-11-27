@@ -158,6 +158,7 @@ func (g *Gateways) Run(ctx context.Context) {
 		case <-ctx.Done():
 			if g.clients != nil {
 				g.c.store.T.IngressClients.Append(g.clients.flush(time.Now().Add(time.Hour))...)
+				g.c.store.T.IngressPaths.Append(g.clients.paths.flush(time.Now().Add(time.Hour))...)
 			}
 			return
 		case <-invTick.C:
@@ -171,6 +172,7 @@ func (g *Gateways) Run(ctx context.Context) {
 			if g.clients != nil {
 				now := time.Now()
 				g.c.store.T.IngressClients.Append(g.clients.flush(now)...)
+				g.c.store.T.IngressPaths.Append(g.clients.paths.flush(now)...)
 				g.c.store.T.Visitors.Append(g.clients.visitors.rows(g.c.cfg, now)...)
 			}
 			if g.gcp != nil {

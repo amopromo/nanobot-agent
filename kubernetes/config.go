@@ -67,6 +67,8 @@ type Config struct {
 	ClientStats     bool    // requisições por IP do access log dos controllers
 	ClientTopIPs    int     // IPs gravados por minuto e controller (o resto vira "other")
 	ClientMaxIPs    int     // IPs diferentes guardados em memória por minuto (proteção num ataque)
+	PathTop         int     // paths gravados por minuto e ingress (o resto vira "other")
+	PathMax         int     // paths diferentes guardados em memória por minuto
 	VisitorsMax     int     // visitantes (IP + user agent) em memória, somando os ingresses
 
 	// GeoIP dos IPs de ingress_clients (geoip.go): arquivo .mmdb montado ou URL baixada e atualizada
@@ -278,7 +280,8 @@ func loadGatewayConfig(c *Config) error {
 		dst      *int
 	}{{"INGRESS_NGINX_METRICS_PORT", "10254", &c.NginxPort}, {"INGRESS_TRAEFIK_METRICS_PORT", "9100", &c.TraefikPort},
 		{"INGRESS_CLIENT_TOP_IPS", "500", &c.ClientTopIPs}, {"INGRESS_CLIENT_MAX_IPS", "20000", &c.ClientMaxIPs},
-		{"INGRESS_VISITORS_MAX", "200000", &c.VisitorsMax}} {
+		{"INGRESS_VISITORS_MAX", "200000", &c.VisitorsMax},
+		{"INGRESS_PATH_TOP", "200", &c.PathTop}, {"INGRESS_PATH_MAX", "5000", &c.PathMax}} {
 		if *n.dst, err = strconv.Atoi(env(n.key, n.def)); err != nil || *n.dst < 1 {
 			return fmt.Errorf("%s inválido: %q", n.key, os.Getenv(n.key))
 		}

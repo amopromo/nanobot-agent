@@ -112,6 +112,8 @@ gateways:
     enabled: true
     topIPs: 500           # IPs gravados por minuto e controller (o resto somado em "other")
     maxIPs: 20000         # IPs diferentes em memória por minuto (proteção num ataque)
+    topPaths: 200         # paths (sem query string) gravados por minuto e ingress em ingress_paths (o resto em "other")
+    maxPaths: 5000        # paths diferentes em memória por minuto
     # Visitantes (IP + user agent, sem bots e health checks) nos últimos 5 min, em memória somando os ingresses
     # (~50 bytes cada); acima disso os números saem como mínimo (capped)
     maxVisitors: 200000

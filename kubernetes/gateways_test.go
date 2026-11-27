@@ -28,6 +28,7 @@ func gatewayConfig(t *testing.T) (*Config, *Credentials) {
 	cfg.TraefikSelector = "app.kubernetes.io/name=traefik"
 	cfg.NginxPort, cfg.TraefikPort = 10254, 9100
 	cfg.SlowSeconds, cfg.ClientTopIPs, cfg.ClientMaxIPs, cfg.VisitorsMax = 1, 500, 20000, 200000
+	cfg.PathTop, cfg.PathMax = 200, 5000
 	cfg.SampleInterval, cfg.GatewayInterval = time.Minute, 5*time.Minute
 	cfg.ExcludeNS = map[string]bool{}
 	return cfg, creds
@@ -335,6 +336,51 @@ func TestClientStatsTraefikEntrypointRouter(t *testing.T) {
 	}
 }
 
+func TestPathStats(t *testing.T) {
+	cfg, creds := gatewayConfig(t)
+	cfg.PathTop, cfg.PathMax = 2, 3
+	created := time.Date(2026, 11, 27, 10, 0, 0, 0, time.UTC)
+	col, _, _ := newTestCollector(t, cfg, creds, created, gatewayObjects(created)...)
+	r := col.newServiceResolver()
+	cs := newClientStats(cfg, func() *serviceResolver { return r })
+	line := func(ip, path string, status int, secs string) string {
+		return fmt.Sprintf(`%s - - [x] "GET %s HTTP/1.1" %d 100 "-" "Mozilla/5.0 (X11; Linux x86_64)" 100 %s [prod-api-80] [] 10.1.0.1:8080 100 %s %d id`, ip, path, status, secs, secs, status)
+	}
+	ts := created.Add(30 * time.Second)
+	deep := "/search/results/AAA-BBB-20261213/1/0/0/"
+	for i := range 5 {
+		cs.observe(ctrlNginx, ts, line(fmt.Sprintf("10.0.0.%d", i), "/", 200, "0.010"))
+	}
+	cs.observe(ctrlNginx, ts, line("10.0.0.1", deep+"?history=1", 200, "1.500")) // query string removida
+	cs.observe(ctrlNginx, ts, line("10.0.0.2", deep, 500, "0.500"))
+	cs.observe(ctrlNginx, ts, line("10.0.0.3", "/a", 404, "0.001"))
+	cs.observe(ctrlNginx, ts, line("10.0.0.3", "/b", 404, "0.001")) // além de PathMax: entra em other
+	rows := cs.paths.flush(created.Add(5 * time.Minute))
+	got := map[string]IngressPathRow{}
+	for _, r := range rows {
+		if r.Ingress == nil || *r.Ingress != "api" || r.NamespaceID == nil {
+			t.Fatalf("sem ingress: %+v", r)
+		}
+		got[r.Path] = r
+	}
+	if len(got) != 3 {
+		t.Fatalf("paths: %+v", got)
+	}
+	if g := got["/"]; g.Requests != 5 || g.Clients != 5 {
+		t.Fatalf("/: %+v", g)
+	}
+	if g := got[deep]; g.Requests != 2 || g.Status5xx != 1 || g.Slow != 1 || g.Clients != 2 || g.LatencyCount != 2 ||
+		*g.LatencySumMS != 2000 || *g.LatencyMaxMS != 1500 {
+		t.Fatalf("path com query: %+v", g)
+	}
+	if g := got[clientOther]; g.Requests != 2 || g.Status4xx != 2 { // /a (fora do top 2) + /b (fora do PathMax)
+		t.Fatalf("other: %+v", g)
+	}
+	if len(cs.paths.flush(created.Add(10*time.Minute))) != 0 {
+		t.Fatal("minuto gravado duas vezes")
+	}
+}
+
 func TestClientStats(t *testing.T) {
 	cfg, creds := gatewayConfig(t)
 	cfg.ClientTopIPs, cfg.ClientMaxIPs = 2, 3
@@ -537,6 +583,7 @@ func TestGatewayDemoData(t *testing.T) {
 			}
 		}
 		store.T.IngressClients.Append(rows...)
+		store.T.IngressPaths.Append(cs.paths.flush(ts)...)
 		store.T.Visitors.Append(cs.visitors.rows(cfg, ts.Add(59*time.Second))...)
 		if ts.Minute()%30 == 0 {
 			if err := store.Flush(ctx); err != nil {
@@ -545,6 +592,7 @@ func TestGatewayDemoData(t *testing.T) {
 		}
 	}
 	store.T.IngressClients.Append(cs.flush(end.Add(time.Hour))...)
+	store.T.IngressPaths.Append(cs.paths.flush(end.Add(time.Hour))...)
 	if err := store.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
