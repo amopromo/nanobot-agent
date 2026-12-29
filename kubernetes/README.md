@@ -33,8 +33,8 @@ Na hora marcada, o agente roda um ciclo:
 
 Impacto no cluster:
 
-- Um container de varredura por vez em todo o cluster, com request de 50m/128Mi e limit de 500m/384Mi. Medido com o Trivy 0.75 (0,5 CPU): imagens Python e Node em ~1s com até 96 MiB; uma imagem Java com centenas de `.jar` em ~3s com 192 MiB (128 MiB estoura). Se estourar a memória, a imagem é varrida de novo, sozinha, com `memoryLimitRetry` (768Mi).
-- `PriorityClass` `nanobot-k8s-scan` com valor negativo e `preemptionPolicy: Never`: num nó cheio o Job espera (o agente desiste em 10 min) e nunca tira um pod da aplicação do lugar.
+- Um container de varredura por vez em todo o cluster, com request de 10m/128Mi e limit de 500m/384Mi. Medido com o Trivy 0.75 (0,5 CPU): imagens Python e Node em ~1s com até 96 MiB; uma imagem Java com centenas de `.jar` em ~3s com 192 MiB (128 MiB estoura). Se estourar a memória, a imagem é varrida de novo, sozinha, com `memoryLimitRetry` (1536Mi).
+- `PriorityClass` `nanobot-k8s-scan` com valor negativo e `preemptionPolicy: Never`: num nó cheio o Job espera (até `security.pendingTimeout`, 20 min; depois as imagens são tentadas mais uma vez no fim do ciclo, em outro nó que as tenha) e nunca tira um pod da aplicação do lugar.
 - O emptyDir do Job guarda o banco do Trivy (~1,5 GB) e, só se alguma imagem tiver `.jar`, o banco Java (~1,5 GB, baixado na primeira imagem que precisar). Fica no disco do nó só durante o Job.
 - Só o scanner de vulnerabilidades (`--scanners vuln`, sem segredos nem configurações), `--parallel 1`, telemetria desligada.
 - Os bancos vêm de `mirror.gcr.io` (público, sem autenticação, acessível fora do GCP), com `ghcr.io` como reserva. Sem internet no cluster, aponte `security.dbRepository`/`security.javaDbRepository` para uma cópia num registry interno.
@@ -210,8 +210,9 @@ Sem `credentials.existingSecret`, o chart cria o Secret (`templates/secret.yaml`
 | `security.trivyImage` | `aquasec/trivy:0.75.0` | Imagem do Trivy (versão fixa) |
 | `security.dbRepository` / `security.javaDbRepository` | (padrão do Trivy) | Repositórios dos bancos (mirror.gcr.io, depois ghcr.io); um registry interno em clusters sem internet |
 | `security.imagesPerJob` | `8` | Imagens varridas em sequência por Job (o banco é baixado uma vez por Job) |
-| `security.imageTimeout` / `security.jobGap` | `5m` / `30s` | Tempo máximo por imagem e pausa entre dois Jobs |
-| `security.resources` | req 50m/128Mi, limit 500m/384Mi | Container de varredura; `memoryLimitRetry` (768Mi) na segunda tentativa |
+| `security.imageTimeout` / `security.jobGap` | `15m` / `30s` | Tempo máximo por imagem e pausa entre dois Jobs |
+| `security.pendingTimeout` | `20m` | Espera por espaço no nó antes de tentar em outro |
+| `security.resources` | req 10m/128Mi, limit 500m/384Mi | Container de varredura; `memoryLimitRetry` (1536Mi) na segunda tentativa |
 | `security.workdirSizeLimit` | `4Gi` | emptyDir do Job (bancos do Trivy) |
 | `security.priorityClass` | `nanobot-k8s-scan`, `-100` | PriorityClass dos Jobs (`create: false` para usar uma existente) |
 

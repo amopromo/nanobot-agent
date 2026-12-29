@@ -49,6 +49,7 @@ type Config struct {
 	ScanWorkdirSize       string // emptyDir do Job: banco do Trivy (~1,5 GB) e, com .jar nas imagens, o banco Java (~1,5 GB)
 	ScanImagesPerJob      int
 	ScanImageTimeout      time.Duration
+	ScanPendingTimeout    time.Duration // espera por espaço no nó antes de tentar em outro
 	ScanJobGap            time.Duration // pausa entre dois Jobs
 	ScanConfigInterval    time.Duration // leitura do _config/security.json
 }
@@ -75,11 +76,11 @@ func LoadConfig() (*Config, error) {
 		TrivyDBRepository:     os.Getenv("TRIVY_DB_REPOSITORY"),
 		TrivyJavaDBRepository: os.Getenv("TRIVY_JAVA_DB_REPOSITORY"),
 		ScanPriorityClass:     os.Getenv("SCAN_PRIORITY_CLASS"),
-		ScanCPURequest:        env("SCAN_CPU_REQUEST", "50m"),
+		ScanCPURequest:        env("SCAN_CPU_REQUEST", "10m"),
 		ScanCPULimit:          env("SCAN_CPU_LIMIT", "500m"),
 		ScanMemoryRequest:     env("SCAN_MEMORY_REQUEST", "128Mi"),
 		ScanMemoryLimit:       env("SCAN_MEMORY_LIMIT", "384Mi"),
-		ScanMemoryLimitRetry:  env("SCAN_MEMORY_LIMIT_RETRY", "768Mi"),
+		ScanMemoryLimitRetry:  env("SCAN_MEMORY_LIMIT_RETRY", "1536Mi"),
 		ScanWorkdirSize:       env("SCAN_WORKDIR_SIZE", "4Gi"),
 	}
 	var err error
@@ -117,7 +118,10 @@ func LoadConfig() (*Config, error) {
 	if c.ScanImagesPerJob, err = strconv.Atoi(env("SCAN_IMAGES_PER_JOB", "8")); err != nil || c.ScanImagesPerJob < 1 {
 		return nil, fmt.Errorf("SCAN_IMAGES_PER_JOB inválido: %q", os.Getenv("SCAN_IMAGES_PER_JOB"))
 	}
-	if c.ScanImageTimeout, err = envDuration("SCAN_IMAGE_TIMEOUT", 5*time.Minute); err != nil {
+	if c.ScanImageTimeout, err = envDuration("SCAN_IMAGE_TIMEOUT", 15*time.Minute); err != nil {
+		return nil, err
+	}
+	if c.ScanPendingTimeout, err = envDuration("SCAN_PENDING_TIMEOUT", 20*time.Minute); err != nil {
 		return nil, err
 	}
 	if c.ScanJobGap, err = envDuration("SCAN_JOB_GAP", 30*time.Second); err != nil {

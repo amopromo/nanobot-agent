@@ -44,7 +44,6 @@ const (
 	scanMount         = "/nanobot-scan" // emptyDir dos Jobs (caminho improvável de existir nas imagens varridas)
 	scanLabelApp      = "nanobot-k8s-scan"
 	scanRecentlyOK    = 20 * time.Hour // digest varrido com sucesso há menos que isso não é varrido de novo (ciclo da agenda)
-	scanPendingLimit  = 10 * time.Minute
 	agentBinary       = "/usr/local/bin/nanobot-k8s-monitoring"
 	maxScanLogBytes   = 64 << 20
 	securityConfigKey = "_config/security.json"
@@ -211,6 +210,19 @@ func nextRun(c SecurityConfig, last, now time.Time) time.Time {
 	return toWeekday(at(last.AddDate(0, 0, c.EveryDays)))
 }
 
+// dueRun é o horário do próximo ciclo da agenda. Antes do primeiro ciclo agendado, vale o horário já anunciado no estado
+// (next_run): recalculado a partir de agora, ele pularia para o período seguinte assim que a hora passasse, e a agenda
+// nunca rodaria. Um horário anunciado com outra agenda (hora ou dia da semana) é descartado.
+func (s *Security) dueRun(c SecurityConfig, now time.Time) time.Time {
+	last := parseTime(s.state.LastScheduled)
+	next := nextRun(c, last, now)
+	if saved := parseTime(s.state.NextRun).UTC(); last.IsZero() && !saved.IsZero() && saved.Before(next) && saved.Hour() == c.HourUTC &&
+		(c.Weekday == nil || int(saved.Weekday()) == *c.Weekday) {
+		return saved
+	}
+	return next
+}
+
 // Run confere a configuração periodicamente e roda os ciclos (um por vez, nesta goroutine).
 func (s *Security) Run(ctx context.Context) {
 	if s.cfg.PodNamespace == "" || s.cfg.AgentImage == "" {
@@ -250,7 +262,7 @@ func (s *Security) check(ctx context.Context) {
 	}
 	c.normalize()
 	now := s.now().UTC()
-	next := nextRun(c, parseTime(s.state.LastScheduled), now)
+	next := s.dueRun(c, now)
 	requested := c.RequestedAt != "" && parseTime(c.RequestedAt).After(parseTime(s.state.HandledRequest))
 	if !requested && now.Before(next) {
 		if s.state.Status != "idle" || s.state.NextRun != next.Format(time.RFC3339) {
@@ -269,7 +281,7 @@ func (s *Security) check(ctx context.Context) {
 	if scheduled {
 		s.state.LastScheduled = s.state.LastStarted
 	}
-	s.state.NextRun = nextRun(c, parseTime(s.state.LastScheduled), s.now().UTC()).Format(time.RFC3339)
+	s.state.NextRun = s.dueRun(c, s.now().UTC()).Format(time.RFC3339)
 	s.saveState(ctx)
 }
 
@@ -371,17 +383,42 @@ func (s *Security) inventory(ctx context.Context, now time.Time) (map[string]*sc
 
 // plan distribui os digests pelos nós (o nó com menos imagens atribuídas primeiro) e devolve os lotes de cada Job.
 // Nós cordoned ou não prontos ficam de fora.
-func (s *Security) plan(targets []*scanTarget) (batches []scanBatch, skipped []*scanTarget) {
-	usable := func(name string) bool {
-		n, err := s.col.nodes.Get(name)
-		return err == nil && !n.Spec.Unschedulable && nodeReady(n)
+func (s *Security) usableNode(name string) bool {
+	n, err := s.col.nodes.Get(name)
+	return err == nil && !n.Spec.Unschedulable && nodeReady(n)
+}
+
+// moveBatches refaz os lotes de um Job que não coube no nó: cada imagem vai para outro nó que a tenha (ou espera de novo
+// no mesmo, se for o único).
+func (s *Security) moveBatches(b scanBatch, targets []*scanTarget) []scanBatch {
+	perNode := map[string][]*scanTarget{}
+	for _, t := range targets {
+		best := ""
+		for n := range t.nodes {
+			if n != b.node && (best == "" || n < best) && s.usableNode(n) {
+				best = n
+			}
+		}
+		if best == "" {
+			best = b.node
+		}
+		perNode[best] = append(perNode[best], t)
 	}
+	var out []scanBatch
+	for n, list := range perNode {
+		out = append(out, scanBatch{node: n, targets: list, retry: b.retry})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].node < out[j].node })
+	return out
+}
+
+func (s *Security) plan(targets []*scanTarget) (batches []scanBatch, skipped []*scanTarget) {
 	perNode := map[string][]*scanTarget{}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].digest < targets[j].digest })
 	for _, t := range targets {
 		var nodes []string
 		for n := range t.nodes {
-			if usable(n) {
+			if s.usableNode(n) {
 				nodes = append(nodes, n)
 			}
 		}
@@ -476,7 +513,7 @@ func (s *Security) runCycle(ctx context.Context, c SecurityConfig, force bool) {
 		}
 		s.state.Current = strings.Join(names, ", ")
 		s.saveState(ctx)
-		results, rest := s.runJob(ctx, cycle, b, c)
+		results, rest, notStarted := s.runJob(ctx, cycle, b, c)
 		for _, r := range results {
 			if r.status == "oom" && !b.retry {
 				// Uma tentativa a mais, sozinha e com o limite maior
@@ -490,10 +527,17 @@ func (s *Security) runCycle(ctx context.Context, c SecurityConfig, force bool) {
 			if attempts[t.digest] < 2 {
 				again = append(again, t)
 			} else {
-				s.record(cycle, scanResult{target: t, node: b.node, status: "error", err: "scan did not run (job failed twice)"})
+				msg := "scan did not run (job failed twice)"
+				if notStarted != "" {
+					msg = notStarted
+				}
+				s.record(cycle, scanResult{target: t, node: b.node, status: "error", err: msg})
 			}
 		}
-		if len(again) > 0 {
+		if len(again) > 0 && notStarted != "" {
+			slog.Warn("varredura: Job não começou, nova tentativa no fim da fila", "node", b.node, "images", len(again), "err", notStarted)
+			batches = append(batches, s.moveBatches(b, again)...)
+		} else if len(again) > 0 {
 			batches = append(batches, scanBatch{node: b.node, targets: again, retry: b.retry})
 		}
 		if len(batches) > 0 {
@@ -642,7 +686,7 @@ func (s *Security) buildScanJob(b scanBatch, c SecurityConfig, cycle time.Time) 
 			SecurityContext: sec("DAC_READ_SEARCH"),
 		})
 	}
-	deadline := int64(300 + len(b.targets)*int(cfg.ScanImageTimeout.Seconds()+60))
+	deadline := int64(s.jobDeadline(len(b.targets)).Seconds())
 	labels := map[string]string{
 		"app.kubernetes.io/name": scanLabelApp, "app.kubernetes.io/managed-by": "nanobot-k8s-monitoring",
 	}
@@ -681,17 +725,23 @@ func (s *Security) buildScanJob(b scanBatch, c SecurityConfig, cycle time.Time) 
 	}
 }
 
+// jobDeadline é o prazo do Job inteiro: a espera por espaço no nó, o download do banco e as imagens.
+func (s *Security) jobDeadline(images int) time.Duration {
+	return s.cfg.ScanPendingTimeout + 5*time.Minute + time.Duration(images)*(s.cfg.ScanImageTimeout+time.Minute)
+}
+
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 // runJob cria o Job do lote, espera terminar e lê o resultado de cada imagem. rest: imagens que não chegaram a rodar.
-func (s *Security) runJob(ctx context.Context, cycle time.Time, b scanBatch, c SecurityConfig) (results []scanResult, rest []*scanTarget) {
+// runJob roda o Job de um lote. rest são as imagens que não chegaram a rodar; notStarted, o motivo de o pod não ter começado.
+func (s *Security) runJob(ctx context.Context, cycle time.Time, b scanBatch, c SecurityConfig) (results []scanResult, rest []*scanTarget, notStarted string) {
 	jobs := s.col.cs.BatchV1().Jobs(s.cfg.PodNamespace)
 	job, err := jobs.Create(ctx, s.buildScanJob(b, c, cycle), metav1.CreateOptions{})
 	if err != nil {
 		for _, t := range b.targets {
 			results = append(results, scanResult{target: t, node: b.node, status: "error", err: "creating the scan job: " + err.Error()})
 		}
-		return results, nil
+		return results, nil, ""
 	}
 	defer func() {
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -705,10 +755,7 @@ func (s *Security) runJob(ctx context.Context, cycle time.Time, b scanBatch, c S
 
 	pod, failure := s.waitJob(ctx, job.Name, len(b.targets))
 	if pod == nil {
-		for _, t := range b.targets {
-			results = append(results, scanResult{target: t, node: b.node, status: "error", err: failure})
-		}
-		return results, nil
+		return nil, b.targets, failure
 	}
 	statuses := map[string]corev1.ContainerStatus{}
 	for _, st := range pod.Status.InitContainerStatuses {
@@ -725,7 +772,7 @@ func (s *Security) runJob(ctx context.Context, cycle time.Time, b scanBatch, c S
 		for _, t := range b.targets {
 			results = append(results, scanResult{target: t, node: b.node, status: "error", err: msg})
 		}
-		return results, nil
+		return results, nil, ""
 	}
 	for i, t := range b.targets {
 		st, ok := statuses[scanContainerName(i)]
@@ -757,7 +804,7 @@ func (s *Security) runJob(ctx context.Context, cycle time.Time, b scanBatch, c S
 			rest = append(rest, t)
 		}
 	}
-	return results, rest
+	return results, rest, ""
 }
 
 // waitJob espera o pod do Job terminar. Devolve o pod (estado final) ou nil e o motivo da falha.
@@ -765,7 +812,7 @@ func (s *Security) runJob(ctx context.Context, cycle time.Time, b scanBatch, c S
 func (s *Security) waitJob(ctx context.Context, name string, images int) (*corev1.Pod, string) {
 	pods := s.col.cs.CoreV1().Pods(s.cfg.PodNamespace)
 	sel := labels.Set{"job-name": name}.String()
-	deadline := time.Now().Add(time.Duration(300+images*int(s.cfg.ScanImageTimeout.Seconds()+60))*time.Second + time.Minute)
+	deadline := time.Now().Add(s.jobDeadline(images) + time.Minute)
 	created := time.Now()
 	var last *corev1.Pod
 	for {
@@ -790,8 +837,8 @@ func (s *Security) waitJob(ctx context.Context, name string, images int) (*corev
 					return p, w.Reason
 				}
 			}
-			if p.Spec.NodeName == "" && time.Since(created) > scanPendingLimit {
-				return nil, "scan pod could not be scheduled on the node within " + scanPendingLimit.String()
+			if p.Spec.NodeName == "" && time.Since(created) > s.cfg.ScanPendingTimeout {
+				return nil, "scan pod could not be scheduled on the node within " + s.cfg.ScanPendingTimeout.String()
 			}
 		}
 		if time.Now().After(deadline) {
