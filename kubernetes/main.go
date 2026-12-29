@@ -100,13 +100,27 @@ func run() error {
 	}
 
 	col := NewCollector(cfg, cs, mc, store)
-	var logs *LogManager
-	if cfg.LogsEnabled {
-		logs = NewLogManager(col)
-		go logs.Run(ctx) // registra o handler do informer antes de iniciar
+	// Requisições por IP (access log dos ingress controllers): o resolver é o do inventário dos gateways
+	var clients *clientStats
+	var gateways *Gateways
+	if cfg.Gateways {
+		gateways = NewGateways(col)
+		if cfg.ClientStats && len(col.ctrlSelectors) > 0 {
+			clients = newClientStats(cfg, gateways.resolve)
+			if clients.geo = newGeoDB(cfg); clients.geo != nil {
+				go clients.geo.Run(ctx)
+			}
+			gateways.clients = clients
+		}
+	}
+	if cfg.LogsEnabled || clients != nil {
+		go NewLogManager(col, clients).Run(ctx) // registra o handler do informer antes de iniciar
 	}
 	if err := col.Start(ctx); err != nil {
 		return err
+	}
+	if gateways != nil {
+		go gateways.Run(ctx)
 	}
 	retention := "nanobot"
 	if cfg.RetentionDays > 0 {
@@ -114,7 +128,9 @@ func run() error {
 	}
 	slog.Info("agente iniciado", "cluster", cfg.ClusterName, "storage", cfg.ClusterPath(), "retention", retention,
 		"sample_interval", cfg.SampleInterval.String(), "flush_interval", cfg.FlushInterval.String(), "reactive", cfg.Reactive,
-		"logs", cfg.LogsEnabled, "security_scan", cfg.SecurityScan, "encrypted", encrypted)
+		"logs", cfg.LogsEnabled, "security_scan", cfg.SecurityScan, "encrypted", encrypted,
+		"gateways", col.gw != nil, "ingress_metrics", cfg.Gateways && cfg.IngressMetrics, "ingress_clients", clients != nil,
+		"gcp_metrics", cfg.GCPMetrics)
 
 	go serveHealth(cfg, col, store)
 	if cfg.SecurityScan {

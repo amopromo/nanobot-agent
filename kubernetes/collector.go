@@ -43,6 +43,9 @@ type Collector struct {
 	cronjobs  cache.GenericLister
 	hpas      autoscalinglisters.HorizontalPodAutoscalerLister // nil: sem permissão ou sem a API autoscaling/v2
 	podInform cache.SharedIndexInformer
+	gw        *gatewayListers // nil: gateways desligados ou sem permissão (gateways.go)
+
+	ctrlSelectors []controllerSelector // pods dos ingress controllers (nginx, traefik)
 
 	now          func() time.Time
 	fetchSummary func(ctx context.Context, node string) ([]byte, error)
@@ -89,6 +92,13 @@ func NewCollector(cfg *Config, cs kubernetes.Interface, mc metadata.Interface, s
 		now:          time.Now,
 		changes:      make(chan struct{}, 1),
 	}
+	if cfg.Gateways {
+		sels, err := parseControllerSelectors(cfg)
+		if err != nil {
+			slog.Warn("ingress controllers não serão identificados", "err", err)
+		}
+		c.ctrlSelectors = sels
+	}
 	c.fetchSummary = func(ctx context.Context, node string) ([]byte, error) {
 		return cs.CoreV1().RESTClient().Get().Resource("nodes").Name(node).
 			SubResource("proxy").Suffix("stats/summary").SetHeader("Accept", "application/json").Do(ctx).Raw()
@@ -104,6 +114,7 @@ func (c *Collector) Start(ctx context.Context) error {
 	} else {
 		c.hpas = c.factory.Autoscaling().V2().HorizontalPodAutoscalers().Lister()
 	}
+	c.startGateways(ctx)
 	c.watchChanges()
 	c.startSystemOOM(ctx)
 	c.factory.Start(ctx.Done())

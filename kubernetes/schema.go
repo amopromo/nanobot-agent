@@ -132,6 +132,135 @@ type LogRow struct {
 	Message     string    `parquet:"message"`
 }
 
+// Gateways (gateways.go): o inventário de Services e Ingresses a cada GATEWAY_INTERVAL e o tráfego dos ingress
+// controllers. Inventário é fato (uma foto por coleta), não dimensão: muda pouco, mas portas, endpoints e regras mudam.
+
+// ServiceRow é um Service na coleta, ligado ao workload dos pods atrás dele (pelas EndpointSlices).
+type ServiceRow struct {
+	TS             time.Time `parquet:"ts,timestamp(microsecond:local)"`
+	ID             int64     `parquet:"id"`
+	NamespaceID    int64     `parquet:"namespace_id"`
+	Name           string    `parquet:"name"`
+	Type           string    `parquet:"type"` // ClusterIP, NodePort, LoadBalancer, ExternalName
+	ClusterIP      *string   `parquet:"cluster_ip,optional"`
+	External       *string   `parquet:"external,optional"` // IPs/hostnames do load balancer e externalIPs, separados por vírgula
+	Ports          string    `parquet:"ports"`             // nome:porta->alvo/protocolo, separados por vírgula
+	WorkloadID     *int64    `parquet:"workload_id,optional"`
+	EndpointsReady int64     `parquet:"endpoints_ready"`
+	EndpointsTotal int64     `parquet:"endpoints_total"`
+}
+
+// IngressRow é um Ingress na coleta. rules é um JSON: [{"host","path","path_type","service","port"}].
+type IngressRow struct {
+	TS             time.Time `parquet:"ts,timestamp(microsecond:local)"`
+	ID             int64     `parquet:"id"`
+	NamespaceID    int64     `parquet:"namespace_id"`
+	Name           string    `parquet:"name"`
+	Class          *string   `parquet:"class,optional"`
+	Controller     string    `parquet:"controller"` // nginx, traefik, gce ou other
+	Hosts          string    `parquet:"hosts"`
+	TLS            bool      `parquet:"tls"`
+	Address        *string   `parquet:"address,optional"`
+	Rules          string    `parquet:"rules"`
+	DefaultBackend *string   `parquet:"default_backend,optional"`
+	GCEURLMap      *string   `parquet:"gce_url_map,optional"`
+}
+
+// IngressSampleRow é o tráfego de um ingress (ou só do service, quando o controller não diz o ingress) num intervalo:
+// a diferença dos contadores do /metrics do controller (nginx, traefik) entre duas coletas, ou o minuto do Cloud
+// Monitoring (gce). Latência em ms; os percentis saem do histograma do intervalo.
+type IngressSampleRow struct {
+	TS           time.Time `parquet:"ts,timestamp(microsecond:local)"`
+	Controller   string    `parquet:"controller"`
+	NamespaceID  *int64    `parquet:"namespace_id,optional"`
+	IngressID    *int64    `parquet:"ingress_id,optional"`
+	Ingress      *string   `parquet:"ingress,optional"`
+	Service      *string   `parquet:"service,optional"`
+	Host         *string   `parquet:"host,optional"`
+	IntervalS    int64     `parquet:"interval_s"`
+	Requests     int64     `parquet:"requests"`
+	Status1xx    int64     `parquet:"status_1xx"`
+	Status2xx    int64     `parquet:"status_2xx"`
+	Status3xx    int64     `parquet:"status_3xx"`
+	Status4xx    int64     `parquet:"status_4xx"`
+	Status5xx    int64     `parquet:"status_5xx"`
+	LatencyAvgMS *float64  `parquet:"latency_avg_ms,optional"`
+	P50MS        *float64  `parquet:"p50_ms,optional"`
+	P95MS        *float64  `parquet:"p95_ms,optional"`
+	P99MS        *float64  `parquet:"p99_ms,optional"`
+	SlowRequests *int64    `parquet:"slow_requests,optional"` // acima de INGRESS_SLOW_SECONDS
+	BytesSent    *int64    `parquet:"bytes_sent,optional"`
+}
+
+// IngressVisitorRow são os visitantes de um ingress no minuto (visitors.go): IP + user agent distintos no último
+// minuto e nos últimos 5, sem bots e health checks, e os dos 5 minutos por dispositivo.
+type IngressVisitorRow struct {
+	TS          time.Time `parquet:"ts,timestamp(microsecond:local)"`
+	Controller  string    `parquet:"controller"`
+	NamespaceID *int64    `parquet:"namespace_id,optional"`
+	IngressID   *int64    `parquet:"ingress_id,optional"`
+	Ingress     *string   `parquet:"ingress,optional"`
+	Service     *string   `parquet:"service,optional"`
+	Visitors1m  int64     `parquet:"visitors_1m"`
+	Visitors5m  int64     `parquet:"visitors_5m"`
+	Bots5m      int64     `parquet:"bots_5m"`
+	Requests1m  int64     `parquet:"requests_1m"`
+	Android     int64     `parquet:"android"`
+	IOS         int64     `parquet:"ios"`
+	Windows     int64     `parquet:"windows"`
+	MacOS       int64     `parquet:"macos"`
+	Linux       int64     `parquet:"linux"`
+	OtherDevice int64     `parquet:"other_device"`
+	Capped      bool      `parquet:"capped"` // INGRESS_VISITORS_MAX atingido: os números são o mínimo
+}
+
+// IngressClientRow são as requisições de um IP num minuto, lidas do access log do controller (base para detectar
+// DDoS e varreduras). Os IPs além do limite do minuto entram somados em ip = "other".
+type IngressClientRow struct {
+	TS           time.Time `parquet:"ts,timestamp(microsecond:local)"`
+	Controller   string    `parquet:"controller"`
+	NamespaceID  *int64    `parquet:"namespace_id,optional"`
+	Ingress      *string   `parquet:"ingress,optional"`
+	Service      *string   `parquet:"service,optional"`
+	IP           string    `parquet:"ip"`
+	Requests     int64     `parquet:"requests"`
+	Status4xx    int64     `parquet:"status_4xx"`
+	Status5xx    int64     `parquet:"status_5xx"`
+	BytesSent    int64     `parquet:"bytes_sent"`
+	LatencyAvgMS *float64  `parquet:"latency_avg_ms,optional"`
+	LatencyMaxMS *float64  `parquet:"latency_max_ms,optional"`
+	Paths        int64     `parquet:"paths"` // paths diferentes (até 50 contados)
+	TopPath      *string   `parquet:"top_path,optional"`
+	UserAgent    *string   `parquet:"user_agent,optional"` // o último visto
+	// GeoIP (geoip.go): vazio sem base configurada, em IPs privados e em "other"
+	Country *string `parquet:"country,optional"` // ISO 3166 (BR, US...)
+	Region  *string `parquet:"region,optional"`  // estado/província
+	City    *string `parquet:"city,optional"`
+	ASN     *int64  `parquet:"asn,optional"`
+	ASOrg   *string `parquet:"as_org,optional"` // provedor (ex.: Amazon.com, Inc.)
+}
+
+// IngressPathRow são as requisições de um ingress por path no minuto (paths.go), a partir do access log. path é sem a
+// query string; "other" soma os paths além de INGRESS_PATH_TOP (ou de INGRESS_PATH_MAX em memória). A latência vem
+// como soma e contagem para a média de vários minutos sair certa.
+type IngressPathRow struct {
+	TS           time.Time `parquet:"ts,timestamp(microsecond:local)"`
+	Controller   string    `parquet:"controller"`
+	NamespaceID  *int64    `parquet:"namespace_id,optional"`
+	Ingress      *string   `parquet:"ingress,optional"`
+	Service      *string   `parquet:"service,optional"`
+	Path         string    `parquet:"path"`
+	Requests     int64     `parquet:"requests"`
+	Status4xx    int64     `parquet:"status_4xx"`
+	Status5xx    int64     `parquet:"status_5xx"`
+	BytesSent    int64     `parquet:"bytes_sent"`
+	Slow         int64     `parquet:"slow"` // latência >= INGRESS_SLOW_SECONDS
+	LatencySumMS *float64  `parquet:"latency_sum_ms,optional"`
+	LatencyCount int64     `parquet:"latency_count"`
+	LatencyMaxMS *float64  `parquet:"latency_max_ms,optional"`
+	Clients      int64     `parquet:"clients"` // IPs diferentes (até 100 contados)
+}
+
 // Varredura de vulnerabilidades das imagens (security.go). A varredura é por digest: uma imagem usada por vários
 // workloads é varrida uma vez só, e image_workloads liga o digest aos workloads que o usavam no início do ciclo.
 
@@ -201,6 +330,13 @@ type Tables struct {
 	ImageWorkloads  *Table[ImageWorkloadRow]
 	ImageScans      *Table[ImageScanRow]
 	Vulnerabilities *Table[VulnerabilityRow]
+
+	Services       *Table[ServiceRow]
+	Ingresses      *Table[IngressRow]
+	IngressSamples *Table[IngressSampleRow]
+	IngressClients *Table[IngressClientRow]
+	Visitors       *Table[IngressVisitorRow]
+	IngressPaths   *Table[IngressPathRow]
 }
 
 func newTables() *Tables {
@@ -219,12 +355,19 @@ func newTables() *Tables {
 		ImageWorkloads:  newTable("image_workloads", true, func(r *ImageWorkloadRow) time.Time { return r.TS }, nil),
 		ImageScans:      newTable("image_scans", true, func(r *ImageScanRow) time.Time { return r.TS }, nil),
 		Vulnerabilities: newTable("vulnerabilities", true, func(r *VulnerabilityRow) time.Time { return r.TS }, nil),
+
+		Services:       newTable("services", true, func(r *ServiceRow) time.Time { return r.TS }, nil),
+		Ingresses:      newTable("ingresses", true, func(r *IngressRow) time.Time { return r.TS }, nil),
+		IngressSamples: newTable("ingress_samples", true, func(r *IngressSampleRow) time.Time { return r.TS }, nil),
+		IngressClients: newTable("ingress_clients", true, func(r *IngressClientRow) time.Time { return r.TS }, nil),
+		Visitors:       newTable("ingress_visitors", true, func(r *IngressVisitorRow) time.Time { return r.TS }, nil),
+		IngressPaths:   newTable("ingress_paths", true, func(r *IngressPathRow) time.Time { return r.TS }, nil),
 	}
 }
 
 func (t *Tables) all() []anyTable {
 	return []anyTable{t.Clusters, t.Namespaces, t.Workloads, t.Nodes, t.Pods, t.PodSamples, t.NodeSamples, t.HPASamples, t.Logs,
-		t.ImageWorkloads, t.ImageScans, t.Vulnerabilities}
+		t.ImageWorkloads, t.ImageScans, t.Vulnerabilities, t.Services, t.Ingresses, t.IngressSamples, t.IngressClients, t.Visitors, t.IngressPaths}
 }
 
 func ptr[T any](v T) *T { return &v }

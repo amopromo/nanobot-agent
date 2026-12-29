@@ -52,6 +52,30 @@ type Config struct {
 	ScanPendingTimeout    time.Duration // espera por espaço no nó antes de tentar em outro
 	ScanJobGap            time.Duration // pausa entre dois Jobs
 	ScanConfigInterval    time.Duration // leitura do _config/security.json
+
+	// Gateways (gateways.go): inventário de Services/Ingresses e tráfego dos ingress controllers
+	Gateways        bool
+	GatewayInterval time.Duration
+	IngressMetrics  bool   // /metrics dos controllers nginx e traefik
+	NginxSelector   string // labels dos pods do controller
+	TraefikSelector string
+	NginxPort       int // porta do /metrics (a anotação prometheus.io/port do pod tem prioridade)
+	TraefikPort     int
+	SlowSeconds     float64 // requisição lenta (slow_requests)
+	GCPMetrics      string  // auto (com ingress gce), true ou false: Cloud Monitoring dos load balancers do GCP
+	GCPProject      string  // vazio: o projeto do metadata server
+	GCPCredentials  string  // JSON de uma service account (vazio: a do metadata server, Workload Identity)
+	ClientStats     bool    // requisições por IP do access log dos controllers
+	ClientTopIPs    int     // IPs gravados por minuto e controller (o resto vira "other")
+	ClientMaxIPs    int     // IPs diferentes guardados em memória por minuto (proteção num ataque)
+	PathTop         int     // paths gravados por minuto e ingress (o resto vira "other")
+	PathMax         int     // paths diferentes guardados em memória por minuto
+	VisitorsMax     int     // visitantes (IP + user agent) em memória, somando os ingresses
+
+	// GeoIP dos IPs de ingress_clients (geoip.go): arquivo .mmdb montado ou URL baixada e atualizada
+	GeoCityDB, GeoCityURL, GeoASNDB, GeoASNURL string
+	GeoRefresh                                 time.Duration
+	GeoLang                                    string // idioma dos nomes (pt-BR; sem ele, en)
 }
 
 // Componentes do próprio Kubernetes (coredns, kube-proxy, etcd...). EXCLUDE_NAMESPACES="" coleta todos.
@@ -136,6 +160,10 @@ func LoadConfig() (*Config, error) {
 		if _, qerr := resource.ParseQuantity(q.v); qerr != nil {
 			return nil, fmt.Errorf("%s inválido: %q", q.name, q.v)
 		}
+	}
+
+	if err := loadGatewayConfig(c); err != nil {
+		return nil, err
 	}
 
 	if !clusterNameRe.MatchString(c.ClusterName) {
@@ -229,4 +257,50 @@ func csvSet(v string) map[string]bool {
 		}
 	}
 	return set
+}
+
+func loadGatewayConfig(c *Config) error {
+	var err error
+	c.NginxSelector = env("INGRESS_NGINX_SELECTOR", "app.kubernetes.io/name=ingress-nginx,app.kubernetes.io/component=controller")
+	c.TraefikSelector = env("INGRESS_TRAEFIK_SELECTOR", "app.kubernetes.io/name=traefik")
+	c.GCPMetrics = strings.ToLower(env("GCP_METRICS", "auto"))
+	c.GCPProject = os.Getenv("GCP_PROJECT")
+	c.GCPCredentials = os.Getenv("GCP_CREDENTIALS_FILE")
+	switch c.GCPMetrics {
+	case "auto", "true", "false":
+	default:
+		return fmt.Errorf("GCP_METRICS inválido: %q (auto, true ou false)", c.GCPMetrics)
+	}
+	for _, b := range []struct {
+		key, def string
+		dst      *bool
+	}{{"GATEWAYS", "true", &c.Gateways}, {"INGRESS_METRICS", "true", &c.IngressMetrics}, {"INGRESS_CLIENT_STATS", "true", &c.ClientStats}} {
+		if *b.dst, err = strconv.ParseBool(env(b.key, b.def)); err != nil {
+			return fmt.Errorf("%s: %w", b.key, err)
+		}
+	}
+	for _, n := range []struct {
+		key, def string
+		dst      *int
+	}{{"INGRESS_NGINX_METRICS_PORT", "10254", &c.NginxPort}, {"INGRESS_TRAEFIK_METRICS_PORT", "9100", &c.TraefikPort},
+		{"INGRESS_CLIENT_TOP_IPS", "500", &c.ClientTopIPs}, {"INGRESS_CLIENT_MAX_IPS", "20000", &c.ClientMaxIPs},
+		{"INGRESS_VISITORS_MAX", "200000", &c.VisitorsMax},
+		{"INGRESS_PATH_TOP", "200", &c.PathTop}, {"INGRESS_PATH_MAX", "5000", &c.PathMax}} {
+		if *n.dst, err = strconv.Atoi(env(n.key, n.def)); err != nil || *n.dst < 1 {
+			return fmt.Errorf("%s inválido: %q", n.key, os.Getenv(n.key))
+		}
+	}
+	if c.SlowSeconds, err = strconv.ParseFloat(env("INGRESS_SLOW_SECONDS", "1"), 64); err != nil || c.SlowSeconds <= 0 {
+		return fmt.Errorf("INGRESS_SLOW_SECONDS inválido: %q", os.Getenv("INGRESS_SLOW_SECONDS"))
+	}
+	if c.GatewayInterval, err = envDuration("GATEWAY_INTERVAL", 5*time.Minute); err != nil {
+		return err
+	}
+	c.GeoCityDB, c.GeoCityURL = os.Getenv("GEOIP_CITY_DB"), os.Getenv("GEOIP_CITY_URL")
+	c.GeoASNDB, c.GeoASNURL = os.Getenv("GEOIP_ASN_DB"), os.Getenv("GEOIP_ASN_URL")
+	c.GeoLang = env("GEOIP_LANG", "pt-BR")
+	if c.GeoRefresh, err = envDuration("GEOIP_REFRESH", 7*24*time.Hour); err != nil {
+		return err
+	}
+	return nil
 }

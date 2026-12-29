@@ -3,6 +3,8 @@ package main
 import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -17,6 +19,12 @@ func slimObject(obj any) (any, error) {
 		return slimNode(o), nil
 	case *autoscalingv2.HorizontalPodAutoscaler:
 		return slimHPA(o), nil
+	case *corev1.Service:
+		return slimService(o), nil
+	case *discoveryv1.EndpointSlice:
+		return slimEndpointSlice(o), nil
+	case *networkingv1.Ingress:
+		return slimIngress(o), nil
 	}
 	return obj, nil
 }
@@ -100,6 +108,19 @@ func slimPod(p *corev1.Pod) *corev1.Pod {
 		}
 		out.Labels["app.kubernetes.io/name"] = scanLabelApp
 	}
+	// Ingress controllers (gateways.go): os labels dos seletores, o IP (o /metrics) e a porta anunciada do /metrics
+	for k, v := range p.Labels {
+		if podLabelKeys[k] {
+			if out.Labels == nil {
+				out.Labels = map[string]string{}
+			}
+			out.Labels[k] = v
+		}
+	}
+	if v := p.Annotations[promPortAnnotation]; v != "" {
+		out.Annotations = map[string]string{promPortAnnotation: v}
+	}
+	out.Status.PodIP = p.Status.PodIP
 	for _, c := range p.Status.Conditions {
 		switch {
 		case c.Type == corev1.PodReady:
@@ -154,6 +175,60 @@ func slimNode(n *corev1.Node) *corev1.Node {
 		if c.Type == corev1.NodeReady || c.Type == corev1.NodeMemoryPressure {
 			out.Status.Conditions = append(out.Status.Conditions, corev1.NodeCondition{Type: c.Type, Status: c.Status})
 		}
+	}
+	return out
+}
+
+// podLabelKeys: labels dos pods guardados no cache (as chaves dos seletores dos ingress controllers). Definido em
+// NewCollector, antes de os informers começarem.
+var podLabelKeys = map[string]bool{}
+
+const promPortAnnotation = "prometheus.io/port"
+
+func slimService(svc *corev1.Service) *corev1.Service {
+	return &corev1.Service{
+		TypeMeta:   svc.TypeMeta,
+		ObjectMeta: slimMeta(svc.ObjectMeta),
+		Spec: corev1.ServiceSpec{Type: svc.Spec.Type, ClusterIP: svc.Spec.ClusterIP, Ports: svc.Spec.Ports,
+			ExternalIPs: svc.Spec.ExternalIPs, ExternalName: svc.Spec.ExternalName},
+		Status: corev1.ServiceStatus{LoadBalancer: svc.Status.LoadBalancer},
+	}
+}
+
+// slimEndpointSlice guarda o service da slice e, de cada endpoint, se está pronto e o pod (sem os endereços).
+func slimEndpointSlice(e *discoveryv1.EndpointSlice) *discoveryv1.EndpointSlice {
+	out := &discoveryv1.EndpointSlice{TypeMeta: e.TypeMeta, ObjectMeta: slimMeta(e.ObjectMeta), AddressType: e.AddressType}
+	if svc := e.Labels[discoveryv1.LabelServiceName]; svc != "" {
+		out.Labels = map[string]string{discoveryv1.LabelServiceName: svc}
+	}
+	out.Endpoints = make([]discoveryv1.Endpoint, len(e.Endpoints))
+	for i, ep := range e.Endpoints {
+		out.Endpoints[i] = discoveryv1.Endpoint{Conditions: discoveryv1.EndpointConditions{Ready: ep.Conditions.Ready}}
+		if ep.TargetRef != nil {
+			out.Endpoints[i].TargetRef = &corev1.ObjectReference{Kind: ep.TargetRef.Kind, Name: ep.TargetRef.Name}
+		}
+	}
+	return out
+}
+
+// Anotações do Ingress que o agente usa: a classe antiga e o URL map criado pelo controller do GCE
+var ingressAnnotations = []string{ingressClassAnnotation, gceURLMapAnnotation}
+
+func slimIngress(ing *networkingv1.Ingress) *networkingv1.Ingress {
+	out := &networkingv1.Ingress{TypeMeta: ing.TypeMeta, ObjectMeta: slimMeta(ing.ObjectMeta), Spec: ing.Spec,
+		Status: ing.Status}
+	for _, k := range ingressAnnotations {
+		if v := ing.Annotations[k]; v != "" {
+			if out.Annotations == nil {
+				out.Annotations = map[string]string{}
+			}
+			out.Annotations[k] = v
+		}
+	}
+	// O certificado não importa, só os hosts com TLS
+	out.Spec.TLS = make([]networkingv1.IngressTLS, len(ing.Spec.TLS))
+	for i, t := range ing.Spec.TLS {
+		out.Spec.TLS[i] = networkingv1.IngressTLS{Hosts: t.Hosts}
 	}
 	return out
 }

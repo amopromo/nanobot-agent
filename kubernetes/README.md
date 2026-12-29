@@ -50,6 +50,58 @@ O estado do ciclo (último, próximo, andamento, imagens com erro) fica em `_sta
 
 RBAC a mais: um `Role` só no namespace do agente para criar, ler e apagar Jobs (ler os pods e os logs já está no ClusterRole). Nenhum acesso a Secrets. Com `security.enabled: false` o agente ignora a configuração e o chart não cria o Role nem a PriorityClass.
 
+## Gateways (Services, Ingresses e tráfego)
+
+Com `gateways.enabled` (ligado), o agente grava:
+
+- **Inventário** a cada `gateways.interval` (5 min): Services (tipo, portas, IPs, o workload dos pods atrás dele e quantos endpoints estão prontos, pelas EndpointSlices) e Ingresses (classe, controller, hosts, TLS, endereço e as regras host/path → service).
+- **Tráfego dos ingress controllers**, por ingress/service/host: requisições por classe de status (1xx..5xx), latência média, p50/p95/p99 e requisições acima de `gateways.slowSeconds` (1s), bytes enviados.
+  - **ingress-nginx** e **traefik**: o `/metrics` (formato Prometheus) de cada pod do controller, a cada `collection.sampleInterval`; o agente grava a diferença dos contadores entre duas leituras. Os pods são achados pelos labels (`gateways.nginx.selector`, `gateways.traefik.selector`), também no kube-system (traefik do k3s), e a porta pela anotação `prometheus.io/port` ou `metricsPort` (10254 e 9100). O agente precisa alcançar o IP do pod nessa porta (uma NetworkPolicy pode bloquear). O traefik não informa o ingress: ele vem do inventário (o ingress traefik que aponta para o service).
+  - **GCE** (Ingress `gce`/`gce-internal` do GKE): o Cloud Monitoring do load balancer (`https/request_count` e `https/total_latencies`), por minuto e URL map (anotação `ingress.kubernetes.io/url-map`), com ~4 min de atraso. Credencial: a service account do pod (Workload Identity) ou `gateways.gcp.credentialsSecret`, com `roles/monitoring.viewer`. Sem credencial, o agente avisa no log e tenta de novo a cada 10 min.
+- **Requisições por IP e minuto** (`gateways.clients`), do access log dos pods do controller (formato padrão do ingress-nginx; traefik com `accessLog` em `common` ou `json`): requisições, 4xx, 5xx, bytes, latência média/máxima, quantos paths diferentes (varredura), o path mais pedido (sem query string) e o último user agent. Só os `topIPs` (500) com mais requisições do minuto por controller; o resto vai somado em `other`, e acima de `maxIPs` (20000) IPs diferentes no minuto os novos já entram em `other` (a memória do agente não cresce num ataque). O IP é o `$remote_addr`/`ClientHost`: atrás de um load balancer que não preserva o IP de origem (`externalTrafficPolicy: Cluster` sem PROXY protocol nem `use-forwarded-headers`), é o do load balancer.
+- **Requisições por path e minuto** (`ingress_paths`, mesmo access log): por ingress, o path sem a query string com requisições, 4xx, 5xx, bytes, lentas (acima de `gateways.slowSeconds`), latência (soma e contagem, para a média de vários minutos sair certa) e máxima, e IPs diferentes (até 100 contados). Por minuto e ingress, só os `gateways.clients.topPaths` (200) paths mais pedidos; o resto vai somado em `other`. Em memória, até `maxPaths` (5000) paths diferentes no minuto; os novos, além disso, também em `other`.
+- **Visitantes** (`ingress_visitors`, a cada minuto, por ingress): IP + user agent distintos no último minuto e nos últimos 5 (o "agora", como o tempo real do Google Analytics), sem bots, ferramentas (curl, python-requests...) e health checks (kube-probe, GoogleHC, ELB-HealthChecker), que vão somados em `bots_5m`; os dos 5 minutos por dispositivo (Android, iOS, Windows, macOS, Linux, outros), pelo user agent. Só o IP subestimaria: operadoras de celular põem milhares de pessoas atrás do mesmo IP. É uma estimativa (sem cookie): quem troca de rede conta duas vezes. Em memória, um hash por visitante, até `maxVisitors` (200 mil); acima disso a linha sai com `capped`. Sem access log (load balancer do GCP, traefik sem `accessLog`), não há visitantes.
+- **GeoIP** dos IPs de `ingress_clients`: país, estado, cidade (nomes em `gateways.geoip.lang`, pt-BR) e ASN/provedor. Bases `.mmdb` (GeoLite2/GeoIP2 da MaxMind ou DB-IP Lite): por URL num Secret (`gateways.geoip.urlSecret`, chaves `city_url` e `asn_url`; aceita `.mmdb`, `.mmdb.gz` e o `.tar.gz` da MaxMind), baixadas no `/data` e atualizadas a cada `refresh` (semanal), ou de um PVC (`existingClaim`). Lidas por memory map; só os IPs gravados no minuto são consultados.
+
+Sem a permissão de ler services/endpointslices/ingresses (chart anterior), o agente avisa no log e segue sem gateways.
+
+### O que precisa estar ligado nos ingress controllers
+
+As métricas de tráfego e latência vêm do `/metrics`; **visitantes, dispositivos e requisições por IP dependem do access log** do controller, com o **IP do cliente** e o **user agent**. Sem access log, as telas mostram tráfego e latência, mas não visitantes nem clientes.
+
+| Controller | Métricas (tráfego, latência) | Access log (visitantes, IPs, dispositivos) |
+|---|---|---|
+| ingress-nginx | o controller expõe o `/metrics` na porta 10254 (`--enable-metrics`, ligado por padrão); `controller.metrics.enabled` do chart publica a porta e cria o Service/ServiceMonitor | ligado por padrão, no formato padrão (`log-format-upstream` sem mudança) |
+| traefik | `metrics.prometheus` com o entrypoint `metrics` (padrão do chart e do k3s, porta 9100) | **desligado por padrão**: ligar, e manter o header `User-Agent` (o chart descarta todos os headers do log) |
+| GCE (GKE) | Cloud Monitoring (`roles/monitoring.viewer`) | não existe no cluster (o log do load balancer fica no Cloud Logging): sem visitantes nem clientes |
+
+**traefik pelo chart helm oficial** (`traefik/traefik`; em versões antigas do chart a chave é `logs.access`: confira com `helm show values`):
+
+```yaml
+accessLog:
+  enabled: true            # --accesslog=true (formato common, o que o agente lê; json também serve)
+  fields:
+    headers:
+      names:
+        User-Agent: keep   # sem isso o user agent sai "-" e todo mundo conta como bot
+```
+
+```bash
+helm get values traefik -n traefik -o yaml > traefik-values.yaml   # os valores atuais, para não perder nada
+helm upgrade traefik traefik/traefik -n traefik --version <a mesma instalada> -f traefik-values.yaml \
+  --set accessLog.enabled=true --set accessLog.fields.headers.names.User-Agent=keep
+```
+
+Sem helm (k3s: `HelmChartConfig` do traefik no kube-system, ou os argumentos do Deployment): `--accesslog=true`, `--accesslog.fields.headers.defaultmode=drop` e `--accesslog.fields.headers.names.User-Agent=keep`.
+
+**IP do cliente:**
+
+- O agente usa o primeiro IP do campo de origem. Com `forwardedHeaders.insecure` (ou `trustedIPs`), o traefik escreve ali a lista do `X-Forwarded-For` (`cliente, proxy1, proxy2`), e o primeiro é o cliente. Sem confiar nos forwarded headers, o campo tem só o IP de quem conectou no traefik.
+- Atrás de um load balancer, o IP de origem só chega ao controller com `externalTrafficPolicy: Local` no Service do controller, com PROXY protocol ou com os forwarded headers confiáveis (ingress-nginx: `use-forwarded-headers: "true"` no ConfigMap). Sem nada disso, todo o tráfego aparece como o IP do load balancer ou do nó, e a contagem por IP e os visitantes ficam errados.
+- Com `forwardedHeaders.insecure`, o cliente pode mandar um `X-Forwarded-For` falso e aparecer com outro IP: prefira `trustedIPs` com os IPs dos proxies na frente do traefik.
+
+**Volume:** com o access log ligado, cada requisição vira uma linha de log. As linhas seguem `logs.namespaces`/`logs.excludeNamespaces`: para ter só os agregados (visitantes e clientes) sem gravar as linhas no storage, ponha o namespace do controller em `logs.excludeNamespaces`. O agente continua lendo o log do controller para as contas.
+
 ## Onde os dados ficam
 
 `<storage.path>/<clusterName>/<tabela>/dt=AAAA-MM-DD/hh=HH/<arquivo>.parquet`, com dia e hora (UTC) do horário das linhas:
@@ -65,6 +117,12 @@ RBAC a mais: um `Role` só no namespace do agente para criar, ler e apagar Jobs 
 | `hpa_samples` | fato | ts, workload_id, namespace_id, name, min_replicas, max_replicas, current_replicas, desired_replicas |
 | `node_samples` | fato | ts, node_id, ready, unschedulable, cpu_*_m, mem_*_bytes, fs_capacity_bytes, fs_used_bytes, ephemeral_*_bytes, pods_count, pods_capacity, memory_pressure (condição MemoryPressure), last_system_oom_at (último evento `SystemOOM` do kubelet: o kernel do nó matou um processo por falta de memória no nó; desde a 0.7.0) |
 | `logs` | fato | ts, pod_id, workload_id, namespace_id, container, message |
+| `services` | fato | ts, id, namespace_id, name, type, cluster_ip, external, ports, workload_id, endpoints_ready, endpoints_total |
+| `ingresses` | fato | ts, id, namespace_id, name, class, controller (nginx, traefik, gce, other), hosts, tls, address, rules (JSON: host, path, path_type, service, port), default_backend, gce_url_map |
+| `ingress_samples` | fato | ts, controller, namespace_id, ingress_id, ingress, service, host, interval_s, requests, status_1xx..status_5xx, latency_avg_ms, p50_ms, p95_ms, p99_ms, slow_requests, bytes_sent |
+| `ingress_clients` | fato | ts (minuto), controller, namespace_id, ingress, service, ip, requests, status_4xx, status_5xx, bytes_sent, latency_avg_ms, latency_max_ms, paths, top_path, user_agent, country, region, city, asn, as_org |
+| `ingress_paths` | fato | ts (minuto), controller, namespace_id, ingress, service, path (sem query string; `other` soma o resto), requests, status_4xx, status_5xx, bytes_sent, slow, latency_sum_ms, latency_count, latency_max_ms, clients (IPs, até 100) |
+| `ingress_visitors` | fato | ts (minuto), controller, namespace_id, ingress_id, ingress, service, visitors_1m, visitors_5m, bots_5m, requests_1m, android, ios, windows, macos, linux, other_device (visitantes dos 5 min por dispositivo), capped |
 | `image_workloads` | fato | ts (início do ciclo), digest, image, namespace_id, workload_id, container, pods: quem usava cada imagem no ciclo |
 | `image_scans` | fato | ts, cycle_ts, digest, image, node, status (ok, error, oom, timeout, skipped), error, duration_ms, vulns, critical, high, medium, low, os_family, os_name, os_eosl (versão do SO fora de suporte) |
 | `vulnerabilities` | fato | ts e digest (os da varredura), vuln_id (CVE/GHSA), severity, score (maior CVSS), title, description, url, pkg, installed, fixed, status, target, pkg_path (arquivo), type (debian, jar, pip...), published |

@@ -1,6 +1,6 @@
 # Somente leitura: pods/logs, nós e o summary do kubelet (nodes/proxy), os donos dos pods para achar o Deployment/CronJob,
-# os HPAs (réplicas atuais x máximo, para os alertas) e os events (o agente só lê os SystemOOM dos nós: falta de memória
-# no nó)
+# os HPAs (réplicas atuais x máximo, para os alertas), os events (o agente só lê os SystemOOM dos nós: falta de memória
+# no nó) e, com gateways.enabled, Services, EndpointSlices e Ingresses
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -26,6 +26,18 @@ rules:
   - apiGroups: ["autoscaling"]
     resources: ["horizontalpodautoscalers"]
     verbs: ["get", "list", "watch"]
+  {{- if .Values.gateways.enabled }}
+  # Gateways: inventário de Services e Ingresses e os pods atrás de cada Service (EndpointSlices, sem os endereços)
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

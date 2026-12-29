@@ -83,6 +83,52 @@ security:
     name: nanobot-k8s-scan
     value: -100
 
+# Gateways: inventário de Services e Ingresses e o tráfego dos ingress controllers (menu Kubernetes > Gateways)
+gateways:
+  enabled: true
+  interval: 5m           # inventário de Services/Ingresses
+  slowSeconds: 1         # requisição lenta (slow_requests)
+  # /metrics de cada pod do controller, a cada collection.sampleInterval (o agente precisa alcançar o IP do pod na
+  # porta: uma NetworkPolicy no namespace do controller pode bloquear). A anotação prometheus.io/port do pod tem
+  # prioridade sobre a porta daqui
+  metrics:
+    enabled: true
+  nginx:
+    selector: app.kubernetes.io/name=ingress-nginx,app.kubernetes.io/component=controller
+    metricsPort: 10254
+  traefik:
+    # O traefik expõe o /metrics na porta 9100 com o entrypoint "metrics" (padrão do chart e do k3s)
+    selector: app.kubernetes.io/name=traefik
+    metricsPort: 9100
+  # Load balancers do GCP (Ingress gce/gce-internal): Cloud Monitoring, por minuto, com ~4 min de atraso. Precisa do
+  # papel roles/monitoring.viewer para a service account do pod (Workload Identity) ou a de credentialsSecret.
+  # auto: liga se houver Ingress com a anotação ingress.kubernetes.io/url-map
+  gcp:
+    enabled: auto
+    project: ""            # vazio: o do metadata server
+    credentialsSecret: ""  # Secret com a chave credentials.json (JSON de service account), fora do GKE
+  # Requisições por IP e minuto do access log dos controllers (DDoS, força bruta, varreduras). As linhas do log seguem
+  # as regras de logs.*; o agente lê o log dos pods do controller mesmo num namespace ignorado
+  clients:
+    enabled: true
+    topIPs: 500           # IPs gravados por minuto e controller (o resto somado em "other")
+    maxIPs: 20000         # IPs diferentes em memória por minuto (proteção num ataque)
+    topPaths: 200         # paths (sem query string) gravados por minuto e ingress em ingress_paths (o resto em "other")
+    maxPaths: 5000        # paths diferentes em memória por minuto
+    # Visitantes (IP + user agent, sem bots e health checks) nos últimos 5 min, em memória somando os ingresses
+    # (~50 bytes cada); acima disso os números saem como mínimo (capped)
+    maxVisitors: 200000
+  # País, estado, cidade e ASN dos IPs. Bases .mmdb (GeoLite2/GeoIP2 da MaxMind ou DB-IP Lite): por URL, baixadas no
+  # /data e atualizadas a cada refresh, ou de um volume (existingClaim + cityFile/asnFile). As URLs ficam num Secret
+  # (podem ter a license key): chaves city_url e asn_url
+  geoip:
+    urlSecret: ""
+    existingClaim: ""
+    cityFile: /geoip/GeoLite2-City.mmdb
+    asnFile: /geoip/GeoLite2-ASN.mmdb
+    refresh: 168h
+    lang: pt-BR
+
 # emptyDir em /data: arquivos esperando o storage voltar e a área da compactação (uma hora de logs por vez)
 bufferSizeLimit: 2Gi
 logLevel: info
