@@ -2,7 +2,7 @@
 #   docker build -t <usuario>/nanobot-k8s-agent:0.7.2 kubernetes/
 #   docker push <usuario>/nanobot-k8s-agent:0.7.2
 # Binário Go estático (sem CGO): a imagem final só tem ele e os certificados (distroless).
-FROM golang:1.26-trixie AS build
+FROM golang:1.26.12-trixie AS build
 ARG TARGETOS TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
