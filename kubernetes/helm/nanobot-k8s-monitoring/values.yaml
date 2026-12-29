@@ -63,17 +63,18 @@ security:
   dbRepository: ""
   javaDbRepository: ""
   imagesPerJob: 8         # imagens varridas em sequência por Job (o banco é baixado uma vez por Job)
-  imageTimeout: 5m
+  imageTimeout: 15m       # tempo máximo por imagem
+  pendingTimeout: 20m     # espera por espaço no nó; depois a imagem é tentada de novo, em outro nó que a tenha
   jobGap: 30s             # pausa entre dois Jobs
   configInterval: 5m      # leitura da configuração gravada pelo Nanobot
   # Limites de cada container do Job (um por vez). Imagens com muitos .jar usam mais memória: se estourar, a
   # imagem é varrida de novo, sozinha, com memoryLimitRetry
   resources:
-    cpuRequest: 50m
+    cpuRequest: 10m       # baixo para caber em nós com a CPU toda reservada
     cpuLimit: 500m
     memoryRequest: 128Mi
     memoryLimit: 384Mi
-    memoryLimitRetry: 768Mi
+    memoryLimitRetry: 1536Mi
   # emptyDir do Job: banco do Trivy (~1,5 GB) e, se houver .jar nas imagens, o banco Java (~1,5 GB)
   workdirSizeLimit: 4Gi
   # PriorityClass dos Jobs: negativa e sem preempção (os pods das aplicações sempre têm preferência)

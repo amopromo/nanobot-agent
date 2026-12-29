@@ -56,6 +56,7 @@ data:
   TRIVY_JAVA_DB_REPOSITORY: {{ .Values.security.javaDbRepository | quote }}
   SCAN_IMAGES_PER_JOB: {{ .Values.security.imagesPerJob | quote }}
   SCAN_IMAGE_TIMEOUT: {{ .Values.security.imageTimeout | quote }}
+  SCAN_PENDING_TIMEOUT: {{ .Values.security.pendingTimeout | quote }}
   SCAN_JOB_GAP: {{ .Values.security.jobGap | quote }}
   SCAN_CONFIG_INTERVAL: {{ .Values.security.configInterval | quote }}
   SCAN_CPU_REQUEST: {{ .Values.security.resources.cpuRequest | quote }}

@@ -164,6 +164,7 @@ func testSecurityConfig(cfg *Config) {
 	cfg.ScanCPURequest, cfg.ScanCPULimit, cfg.ScanMemoryRequest = "50m", "500m", "128Mi"
 	cfg.ScanMemoryLimit, cfg.ScanMemoryLimitRetry, cfg.ScanWorkdirSize = "384Mi", "768Mi", "4Gi"
 	cfg.ScanImagesPerJob, cfg.ScanImageTimeout, cfg.ScanJobGap = 2, 5*time.Minute, time.Millisecond
+	cfg.ScanPendingTimeout = 20 * time.Minute
 	cfg.ScanPriorityClass = "nanobot-scan"
 	cfg.ExcludeNS = map[string]bool{"kube-system": true}
 }
@@ -391,5 +392,93 @@ func TestSecurityCycle(t *testing.T) {
 	raw, _ := json.Marshal(s.state)
 	if s.state.Status != "disabled" || s.state.NextRun != "" {
 		t.Fatalf("desligado: %s", raw)
+	}
+}
+
+// O primeiro ciclo da agenda roda na primeira conferência depois da hora marcada (o agente confere a cada 5 minutos).
+func TestFirstScheduledRun(t *testing.T) {
+	cfg, creds := testConfig(t)
+	testSecurityConfig(cfg)
+	scanPollInterval = time.Millisecond
+	col, store, _ := newTestCollector(t, cfg, creds, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC),
+		imagePod("prod", "web-1", "node-a", owner("StatefulSet", "web"), "repo/web:1", "repo/web@sha256:web"))
+	f := &fakeScanJobs{logs: map[string]string{}}
+	f.install(col.cs.(*fake.Clientset))
+	ctx, sunday := context.Background(), 0
+	conf := SecurityConfig{Enabled: true, EveryDays: 7, Weekday: &sunday, HourUTC: 5}
+	now := time.Date(2026, 10, 24, 23, 58, 7, 0, time.UTC)
+	newAgent := func() *Security {
+		s := NewSecurity(cfg, col, store)
+		s.now = func() time.Time { return now }
+		s.readLog = func(_ context.Context, pod, container string) string { return f.logs[pod+"/"+container] }
+		if _, err := s.getJSON(ctx, securityStateKey, &s.state); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	put := func() {
+		if err := newAgent().putJSON(ctx, securityConfigKey, conf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put()
+	newAgent().check(ctx)
+	// Agenda mudada para as 6h antes do primeiro ciclo: o horário anunciado (5h) não vale mais
+	conf.HourUTC = 6
+	put()
+	now = time.Date(2026, 10, 25, 5, 3, 7, 0, time.UTC)
+	newAgent().check(ctx)
+	if f.created != 0 {
+		t.Fatalf("rodou no horário antigo: %d jobs", f.created)
+	}
+	// 6h03, depois de um restart do agente: roda uma vez e o próximo fica para o domingo seguinte
+	now = time.Date(2026, 10, 25, 6, 3, 7, 0, time.UTC)
+	s := newAgent()
+	s.check(ctx)
+	if f.created != 1 || s.state.LastScheduled != "2026-10-25T06:03:07Z" || s.state.NextRun != "2026-11-01T06:00:00Z" {
+		t.Fatalf("primeiro ciclo da agenda: jobs=%d %+v", f.created, s.state)
+	}
+	now = now.Add(5 * time.Minute)
+	s.check(ctx)
+	if f.created != 1 {
+		t.Fatalf("rodou de novo: %d jobs", f.created)
+	}
+}
+
+// Nó sem CPU livre: o Job não começa e a imagem é varrida em outro nó que a tenha; sem outro nó, fica o motivo.
+func TestScanNodeFull(t *testing.T) {
+	cfg, creds := testConfig(t)
+	testSecurityConfig(cfg)
+	cfg.ScanPendingTimeout = 20 * time.Millisecond
+	scanPollInterval = time.Millisecond
+	col, store, _ := newTestCollector(t, cfg, creds, time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC),
+		imagePod("prod", "web-1", "node-a", owner("StatefulSet", "web"), "repo/web:1", "repo/web@sha256:web"),
+		imagePod("prod", "web-2", "node-b", owner("StatefulSet", "web"), "repo/web:1", "repo/web@sha256:web"),
+		imagePod("prod", "only-1", "node-a", owner("StatefulSet", "only"), "repo/only:1", "repo/only@sha256:only"))
+	cs := col.cs.(*fake.Clientset)
+	f := &fakeScanJobs{logs: map[string]string{}}
+	f.install(cs)
+	full := 0
+	cs.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		job := a.(k8stesting.CreateAction).GetObject().(*batchv1.Job)
+		if job.Annotations["nanobot.io/node"] != "node-a" {
+			return false, nil, nil
+		}
+		full++
+		job.Name = fmt.Sprintf("nanobot-scan-full-%d", full)
+		return true, job, cs.Tracker().Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: job.Name, Namespace: job.Namespace,
+			Labels: map[string]string{"job-name": job.Name}}, Status: corev1.PodStatus{Phase: corev1.PodPending}})
+	})
+	s := NewSecurity(cfg, col, store)
+	s.now = func() time.Time { return time.Date(2026, 10, 25, 5, 0, 0, 0, time.UTC) }
+	s.readLog = func(_ context.Context, pod, container string) string { return f.logs[pod+"/"+container] }
+	c := SecurityConfig{Enabled: true}
+	c.normalize()
+	s.runCycle(context.Background(), c, true)
+	if s.state.Scanned != 1 || s.state.Failed != 1 || s.state.ScannedAt["sha256:web"] == "" || full != 2 {
+		t.Fatalf("nó cheio: full=%d %+v", full, s.state)
+	}
+	if !strings.Contains(s.state.LastError, "repo/only:1") || !strings.Contains(s.state.LastError, "could not be scheduled") {
+		t.Fatalf("motivo: %s", s.state.LastError)
 	}
 }
